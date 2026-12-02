@@ -193,22 +193,19 @@ public struct VirtualizedList<Data: RandomAccessCollection, ID: Hashable, RowCon
                         }
                     }
 
-                    // Draw scrollbar if list overflows viewport
+                    // Draw scrollbar if list overflows viewport (continuous, center-aligned ┃ on │)
                     if needsScrollbar {
-                        let trackX = rect.maxX - 1
-                        let trackH = rect.height
-                        let thumbH = max(1, (trackH * visibleRowSlots) / max(1, count))
-                        let thumbTravel = max(0, trackH - thumbH)
-                        let thumbY = maxScroll > 0 ? (state.scrollOffset * thumbTravel) / maxScroll : 0
-                        for row in 0..<trackH {
-                            let isThumb = row >= thumbY && row < (thumbY + thumbH)
-                            buffer.setCell(
-                                x: trackX,
-                                y: rect.minY + row,
-                                symbol: isThumb ? "▐" : "░",
-                                style: CellStyle(fg: isThumb ? theme.accent : theme.muted)
-                            )
-                        }
+                        buffer.drawVerticalScrollbar(
+                            x: rect.maxX - 1,
+                            y: rect.minY,
+                            height: rect.height,
+                            contentLength: count,
+                            viewportLength: visibleRowSlots,
+                            offset: state.scrollOffset,
+                            style: .line,
+                            thumbStyle: CellStyle(fg: theme.accent),
+                            trackStyle: CellStyle(fg: theme.muted)
+                        )
                     }
 
                     // Mouse wheel scrolling

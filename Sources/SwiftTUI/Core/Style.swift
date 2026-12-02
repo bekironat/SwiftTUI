@@ -314,3 +314,39 @@ public enum BorderStyle: Equatable, Hashable, Sendable {
         }
     }
 }
+
+/// Visual glyph set for vertical and horizontal scroll indicators.
+public struct ScrollbarStyle: Equatable, Hashable, Sendable {
+    public var thumbSymbol: String
+    public var trackSymbol: String
+    public var horizontalThumbSymbol: String
+    public var horizontalTrackSymbol: String
+
+    public init(
+        thumbSymbol: String = "┃",
+        trackSymbol: String = "│",
+        horizontalThumbSymbol: String = "━",
+        horizontalTrackSymbol: String = "─"
+    ) {
+        self.thumbSymbol = thumbSymbol
+        self.trackSymbol = trackSymbol
+        self.horizontalThumbSymbol = horizontalThumbSymbol
+        self.horizontalTrackSymbol = horizontalTrackSymbol
+    }
+
+    /// Continuous, center-aligned box-drawing scrollbar (`┃` thumb on `│` track; `━` on `─` horizontally).
+    public static let line = ScrollbarStyle(
+        thumbSymbol: "┃",
+        trackSymbol: "│",
+        horizontalThumbSymbol: "━",
+        horizontalTrackSymbol: "─"
+    )
+
+    /// Full-width solid block thumb (`█`) on a centered rail (`│` / `─`).
+    public static let block = ScrollbarStyle(
+        thumbSymbol: "█",
+        trackSymbol: "│",
+        horizontalThumbSymbol: "█",
+        horizontalTrackSymbol: "─"
+    )
+}

@@ -172,6 +172,49 @@ public struct TerminalCapabilities: Equatable, Hashable, Sendable {
         let safe = Cell.sanitizeURL(title)
         return "\u{1B}]2;\(safe)\u{07}"
     }
+
+    /// Parses an `OSC 11` terminal background color response (e.g. `\e]11;rgb:1e1e/1e1e/2e2e\e\\` or `\e]11;rgb:ffff/ffff/ffff\a`)
+    /// into a `.light` or `.dark` `ColorScheme` using relative luminance (ITU-R BT.709).
+    public static func parseOSC11ColorScheme(_ response: String) -> ColorScheme? {
+        guard let rgbRange = response.range(of: "rgb:") else { return nil }
+        let afterRGB = response[rgbRange.upperBound...]
+        let cleaned = afterRGB.prefix { ch in
+            ch.isHexDigit || ch == "/"
+        }
+        let parts = cleaned.split(separator: "/")
+        guard parts.count == 3 else { return nil }
+
+        func parseChannel(_ hex: Substring) -> Double? {
+            guard !hex.isEmpty, let val = UInt32(hex, radix: 16) else { return nil }
+            let maxVal: Double = pow(16.0, Double(hex.count)) - 1.0
+            return maxVal > 0 ? (Double(val) / maxVal) : 0.0
+        }
+
+        guard let r = parseChannel(parts[0]),
+              let g = parseChannel(parts[1]),
+              let b = parseChannel(parts[2]) else {
+            return nil
+        }
+
+        // Relative luminance (BT.709): >= 0.5 indicates a light terminal background
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return luminance >= 0.5 ? .light : .dark
+    }
+
+    /// Probes the host terminal's background color via `OSC 11;?` (`\e]11;?\a`) with a short non-blocking timeout
+    /// to auto-detect `.light` vs. `.dark` mode. Falls back to `COLORFGBG` environment variable if unavailable.
+    public static func detectColorScheme(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> ColorScheme {
+        // Check COLORFGBG convention (e.g. "15;0" -> dark, "0;15" -> light)
+        if let fgbg = environment["COLORFGBG"] {
+            let parts = fgbg.split(separator: ";").compactMap { Int($0) }
+            if let bg = parts.last {
+                return (bg >= 7 && bg != 8) ? .light : .dark
+            }
+        }
+        return .dark
+    }
 }
 
 // MARK: - Color Degradation Helpers

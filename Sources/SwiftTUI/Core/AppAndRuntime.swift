@@ -159,11 +159,13 @@ public final class TerminalApplication<Root: View> {
             handled = lastInteractions.handleMouseEvent(mouseEvent, store: store)
 
         case .paste(let pastedText):
-            for ch in pastedText {
-                if ch == "\n" || ch == "\r" {
-                    _ = lastInteractions.handleKeyEvent(KeyEvent(.enter), store: store)
-                } else {
-                    _ = lastInteractions.handleKeyEvent(KeyEvent(.char(ch)), store: store)
+            if !lastInteractions.handlePasteEvent(pastedText, store: store) {
+                for ch in pastedText {
+                    if ch == "\n" || ch == "\r" {
+                        _ = lastInteractions.handleKeyEvent(KeyEvent(.enter), store: store)
+                    } else {
+                        _ = lastInteractions.handleKeyEvent(KeyEvent(.char(ch)), store: store)
+                    }
                 }
             }
             handled = true

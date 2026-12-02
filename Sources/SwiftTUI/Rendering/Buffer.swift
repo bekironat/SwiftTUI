@@ -497,6 +497,66 @@ public struct Buffer {
         }
     }
 
+    /// Draws a continuous, center-aligned vertical scrollbar (`┃` thumb on `│` track by default).
+    public mutating func drawVerticalScrollbar(
+        x: Int,
+        y: Int,
+        height: Int,
+        contentLength: Int,
+        viewportLength: Int,
+        offset: Int,
+        style: ScrollbarStyle = .line,
+        thumbStyle: CellStyle = CellStyle(fg: .brightCyan),
+        trackStyle: CellStyle = CellStyle(fg: .brightBlack)
+    ) {
+        guard height > 0, contentLength > viewportLength else { return }
+        let maxOffset = max(1, contentLength - viewportLength)
+        let clampedOffset = max(0, min(maxOffset, offset))
+        let thumbH = max(1, min(height, (height * max(1, viewportLength)) / max(1, contentLength)))
+        let thumbTravel = max(0, height - thumbH)
+        let thumbY = (clampedOffset * thumbTravel) / maxOffset
+
+        for row in 0..<height {
+            let isThumb = row >= thumbY && row < (thumbY + thumbH)
+            setCell(
+                x: x,
+                y: y + row,
+                symbol: isThumb ? style.thumbSymbol : style.trackSymbol,
+                style: isThumb ? thumbStyle : trackStyle
+            )
+        }
+    }
+
+    /// Draws a continuous, center-aligned horizontal scrollbar (`━` thumb on `─` track by default).
+    public mutating func drawHorizontalScrollbar(
+        x: Int,
+        y: Int,
+        width: Int,
+        contentLength: Int,
+        viewportLength: Int,
+        offset: Int,
+        style: ScrollbarStyle = .line,
+        thumbStyle: CellStyle = CellStyle(fg: .brightCyan),
+        trackStyle: CellStyle = CellStyle(fg: .brightBlack)
+    ) {
+        guard width > 0, contentLength > viewportLength else { return }
+        let maxOffset = max(1, contentLength - viewportLength)
+        let clampedOffset = max(0, min(maxOffset, offset))
+        let thumbW = max(1, min(width, (width * max(1, viewportLength)) / max(1, contentLength)))
+        let thumbTravel = max(0, width - thumbW)
+        let thumbX = (clampedOffset * thumbTravel) / maxOffset
+
+        for col in 0..<width {
+            let isThumb = col >= thumbX && col < (thumbX + thumbW)
+            setCell(
+                x: x + col,
+                y: y,
+                symbol: isThumb ? style.horizontalThumbSymbol : style.horizontalTrackSymbol,
+                style: isThumb ? thumbStyle : trackStyle
+            )
+        }
+    }
+
     /// Draws a box border around `rect` with optional top and bottom titles.
     public mutating func drawBorder(
         _ rect: Rect,

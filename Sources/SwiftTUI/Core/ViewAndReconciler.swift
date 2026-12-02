@@ -88,6 +88,8 @@ public final class InteractionRegistry {
     public private(set) var priorityKeyInterceptors: [KeyInterceptor] = []
     /// Focus-specific key handlers keyed by `focusID`.
     public private(set) var focusedKeyHandlers: [AnyHashable: @MainActor (KeyEvent) -> Bool] = [:]
+    /// Focus-specific bulk paste handlers keyed by `focusID` (avoids per-character dispatch on large pastes).
+    public private(set) var focusedPasteHandlers: [AnyHashable: @MainActor (String) -> Bool] = [:]
     /// General key press handlers (from `.onKeyPress`) evaluated in reverse registration order (innermost to outermost).
     public private(set) var bubbleKeyHandlers: [@MainActor (KeyEvent) -> Bool] = []
     /// Global keyboard shortcuts (from `.keyboardShortcut`).
@@ -122,6 +124,10 @@ public final class InteractionRegistry {
 
     public func registerFocusedKeyHandler(for id: AnyHashable, handler: @escaping @MainActor (KeyEvent) -> Bool) {
         focusedKeyHandlers[id] = handler
+    }
+
+    public func registerFocusedPasteHandler(for id: AnyHashable, handler: @escaping @MainActor (String) -> Bool) {
+        focusedPasteHandlers[id] = handler
     }
 
     public func registerBubbleKeyHandler(_ handler: @escaping @MainActor (KeyEvent) -> Bool) {
@@ -233,6 +239,14 @@ public final class InteractionRegistry {
             return true
         }
 
+        return false
+    }
+
+    /// Routes a bulk bracketed paste string directly to the currently focused control if it registered a paste handler.
+    public func handlePasteEvent(_ text: String, store: StateStore) -> Bool {
+        if let activeFocus = store.activeFocusID, let handler = focusedPasteHandlers[activeFocus] {
+            return handler(text)
+        }
         return false
     }
 

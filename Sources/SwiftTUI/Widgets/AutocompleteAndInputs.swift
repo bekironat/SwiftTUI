@@ -300,21 +300,19 @@ public enum AutocompletePopupRenderer {
             }
         }
 
-        // Scrollbar on right border if items > visibleCount
+        // Scrollbar on right border if items > visibleCount (aligned ┃ thumb on │ border)
         if items.count > visibleCount {
-            let trackX = popupRect.maxX - 1
-            let thumbH = max(1, (visibleCount * visibleCount) / items.count)
-            let maxScroll = max(1, items.count - visibleCount)
-            let thumbY = (scrollOffset * max(0, visibleCount - thumbH)) / maxScroll
-            for r in 0..<visibleCount {
-                let isThumb = r >= thumbY && r < (thumbY + thumbH)
-                buffer.setCell(
-                    x: trackX,
-                    y: popupRect.minY + 1 + r,
-                    symbol: isThumb ? "▐" : "│",
-                    style: CellStyle(fg: isThumb ? .brightYellow : .brightCyan, bg: bgColor)
-                )
-            }
+            buffer.drawVerticalScrollbar(
+                x: popupRect.maxX - 1,
+                y: popupRect.minY + 1,
+                height: visibleCount,
+                contentLength: items.count,
+                viewportLength: visibleCount,
+                offset: scrollOffset,
+                style: .line,
+                thumbStyle: CellStyle(fg: .brightYellow, bg: bgColor),
+                trackStyle: CellStyle(fg: .brightCyan, bg: bgColor)
+            )
         }
 
         // Documentation line at bottom inside border if present
@@ -360,10 +358,35 @@ public enum AutocompletePopupRenderer {
 
 // MARK: - TextField (Single-Line Input with Cursor & Autocomplete)
 
+internal struct TextFieldUndoEntry {
+    var text: String
+    var cursorIndex: Int
+}
+
 internal struct TextFieldWidgetState {
     var cursorIndex: Int = 0
     var scrollOffset: Int = 0
+    var selectionAnchor: Int? = nil
+    var undoStack: [TextFieldUndoEntry] = []
+    var redoStack: [TextFieldUndoEntry] = []
     var popup = AutocompletePopupState()
+
+    mutating func pushUndo(text: String, cursor: Int) {
+        if undoStack.last?.text == text { return }
+        undoStack.append(TextFieldUndoEntry(text: text, cursorIndex: cursor))
+        if undoStack.count > 64 {
+            undoStack.removeFirst()
+        }
+        redoStack.removeAll(keepingCapacity: true)
+    }
+
+    func selectionRange(length: Int) -> Range<Int>? {
+        guard let anchor = selectionAnchor else { return nil }
+        let a = max(0, min(length, anchor))
+        let b = max(0, min(length, cursorIndex))
+        guard a != b else { return nil }
+        return min(a, b)..<max(a, b)
+    }
 }
 
 /// A single-line editable text input field with cursor navigation, submission handler, and optional terminal autocomplete popup.
@@ -446,14 +469,27 @@ public struct TextField: View, _PrimitiveView {
                             maxWidth: rect.width
                         )
                     } else {
-                        let visibleSlice = chars.dropFirst(state.scrollOffset).prefix(visibleW)
-                        buffer.writeString(
-                            x: rect.minX,
-                            y: rect.minY,
-                            String(visibleSlice),
-                            style: CellStyle(fg: isFocused ? .brightWhite : .white, bg: bg),
-                            maxWidth: rect.width
-                        )
+                        let selRange = isFocused ? state.selectionRange(length: chars.count) : nil
+                        let visibleSlice = Array(chars.dropFirst(state.scrollOffset).prefix(visibleW))
+                        if let selRange {
+                            for (offsetIdx, ch) in visibleSlice.enumerated() {
+                                let charIdx = state.scrollOffset + offsetIdx
+                                let inSel = selRange.contains(charIdx)
+                                let cellStyle = CellStyle(
+                                    fg: inSel ? .black : .brightWhite,
+                                    bg: inSel ? .brightYellow : bg
+                                )
+                                buffer.setCell(x: rect.minX + offsetIdx, y: rect.minY, symbol: String(ch), style: cellStyle)
+                            }
+                        } else {
+                            buffer.writeString(
+                                x: rect.minX,
+                                y: rect.minY,
+                                String(visibleSlice),
+                                style: CellStyle(fg: isFocused ? .brightWhite : .white, bg: bg),
+                                maxWidth: rect.width
+                            )
+                        }
                     }
 
                     let screenCursorX = min(rect.maxX - 1, rect.minX + max(0, state.cursorIndex - state.scrollOffset))
@@ -571,6 +607,26 @@ public struct TextField: View, _PrimitiveView {
                         }
                     }
 
+                    // Bulk bracketed paste handler (O(1) single-pass insert, replaces selection)
+                    interactions.registerFocusedPasteHandler(for: targetFocusID) { pasted in
+                        let clean = pasted.replacingOccurrences(of: "\r\n", with: " ").replacingOccurrences(of: "\n", with: " ")
+                        var mutableChars = Array(binding.wrappedValue)
+                        state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
+                        if let sel = state.selectionRange(length: mutableChars.count) {
+                            mutableChars.removeSubrange(sel)
+                            state.cursorIndex = sel.lowerBound
+                            state.selectionAnchor = nil
+                        }
+                        let insertChars = Array(clean)
+                        let idx = max(0, min(mutableChars.count, state.cursorIndex))
+                        mutableChars.insert(contentsOf: insertChars, at: idx)
+                        state.cursorIndex = idx + insertChars.count
+                        state.popup.dismissedAtPrefix = nil
+                        binding.wrappedValue = String(mutableChars)
+                        store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                        return true
+                    }
+
                     // Standard focused key handling for TextField
                     interactions.registerFocusedKeyHandler(for: targetFocusID) { key in
                         if key.isCtrlSpace {
@@ -582,31 +638,148 @@ public struct TextField: View, _PrimitiveView {
                         }
 
                         var mutableChars = Array(binding.wrappedValue)
+                        let currentSel = state.selectionRange(length: mutableChars.count)
+
+                        // Undo (Ctrl+Z) & Redo (Ctrl+Y)
+                        if key.modifiers == [.control] && key.key == .char("z") {
+                            if let prev = state.undoStack.popLast() {
+                                state.redoStack.append(TextFieldUndoEntry(text: binding.wrappedValue, cursorIndex: state.cursorIndex))
+                                binding.wrappedValue = prev.text
+                                state.cursorIndex = min(prev.text.count, prev.cursorIndex)
+                                state.selectionAnchor = nil
+                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            }
+                            return true
+                        }
+                        if key.modifiers == [.control] && key.key == .char("y") {
+                            if let next = state.redoStack.popLast() {
+                                state.undoStack.append(TextFieldUndoEntry(text: binding.wrappedValue, cursorIndex: state.cursorIndex))
+                                binding.wrappedValue = next.text
+                                state.cursorIndex = min(next.text.count, next.cursorIndex)
+                                state.selectionAnchor = nil
+                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            }
+                            return true
+                        }
+
+                        // Select All (Ctrl+A)
+                        if key.modifiers == [.control] && key.key == .char("a") {
+                            state.selectionAnchor = 0
+                            state.cursorIndex = mutableChars.count
+                            store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            return true
+                        }
+
+                        // Copy selection (Alt+C / Cmd+C) & Cut selection (Ctrl+X)
+                        if (key.modifiers == [.command] || key.modifiers == [.alt]) && key.key == .char("c") {
+                            if let sel = currentSel {
+                                TerminalClipboard.shared.copy(String(mutableChars[sel]))
+                                store.markDirty()
+                            }
+                            return true
+                        }
+                        if key.modifiers == [.control] && key.key == .char("x") {
+                            if let sel = currentSel {
+                                TerminalClipboard.shared.copy(String(mutableChars[sel]))
+                                state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
+                                mutableChars.removeSubrange(sel)
+                                state.cursorIndex = sel.lowerBound
+                                state.selectionAnchor = nil
+                                binding.wrappedValue = String(mutableChars)
+                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            }
+                            return true
+                        }
+
+                        // Emacs/readline word navigation: Alt+B (back word), Alt+F (forward word)
+                        if key.modifiers == [.alt] && key.key == .char("b") {
+                            var idx = state.cursorIndex
+                            while idx > 0 && !AutocompleteContext.isIdentifierChar(mutableChars[idx - 1]) { idx -= 1 }
+                            while idx > 0 && AutocompleteContext.isIdentifierChar(mutableChars[idx - 1]) { idx -= 1 }
+                            state.cursorIndex = idx
+                            state.selectionAnchor = nil
+                            store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            return true
+                        }
+                        if key.modifiers == [.alt] && key.key == .char("f") {
+                            var idx = state.cursorIndex
+                            while idx < mutableChars.count && !AutocompleteContext.isIdentifierChar(mutableChars[idx]) { idx += 1 }
+                            while idx < mutableChars.count && AutocompleteContext.isIdentifierChar(mutableChars[idx]) { idx += 1 }
+                            state.cursorIndex = idx
+                            state.selectionAnchor = nil
+                            store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            return true
+                        }
+
+                        // Delete previous word: Ctrl+W or Alt+Backspace
+                        if (key.modifiers == [.control] && key.key == .char("w")) ||
+                           (key.modifiers == [.alt] && key.key == .backspace) {
+                            if state.cursorIndex > 0 {
+                                state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
+                                var start = state.cursorIndex
+                                while start > 0 && !AutocompleteContext.isIdentifierChar(mutableChars[start - 1]) { start -= 1 }
+                                while start > 0 && AutocompleteContext.isIdentifierChar(mutableChars[start - 1]) { start -= 1 }
+                                mutableChars.removeSubrange(start..<state.cursorIndex)
+                                state.cursorIndex = start
+                                state.selectionAnchor = nil
+                                binding.wrappedValue = String(mutableChars)
+                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            }
+                            return true
+                        }
+
                         switch key.key {
                         case .left:
-                            if state.cursorIndex > 0 {
-                                state.cursorIndex -= 1
-                                state.popup.isExplicit = false
-                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            if key.modifiers.contains(.shift) {
+                                if state.selectionAnchor == nil { state.selectionAnchor = state.cursorIndex }
+                                state.cursorIndex = max(0, state.cursorIndex - 1)
+                            } else {
+                                state.selectionAnchor = nil
+                                if state.cursorIndex > 0 { state.cursorIndex -= 1 }
                             }
+                            state.popup.isExplicit = false
+                            store.setWidgetState(state, forPath: fieldPath, markDirty: true)
                             return true
                         case .right:
-                            if state.cursorIndex < mutableChars.count {
-                                state.cursorIndex += 1
-                                state.popup.isExplicit = false
-                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            if key.modifiers.contains(.shift) {
+                                if state.selectionAnchor == nil { state.selectionAnchor = state.cursorIndex }
+                                state.cursorIndex = min(mutableChars.count, state.cursorIndex + 1)
+                            } else {
+                                state.selectionAnchor = nil
+                                if state.cursorIndex < mutableChars.count { state.cursorIndex += 1 }
                             }
+                            state.popup.isExplicit = false
+                            store.setWidgetState(state, forPath: fieldPath, markDirty: true)
                             return true
                         case .home:
+                            if key.modifiers.contains(.shift) {
+                                if state.selectionAnchor == nil { state.selectionAnchor = state.cursorIndex }
+                            } else {
+                                state.selectionAnchor = nil
+                            }
                             state.cursorIndex = 0
                             store.setWidgetState(state, forPath: fieldPath, markDirty: true)
                             return true
                         case .end:
+                            if key.modifiers.contains(.shift) {
+                                if state.selectionAnchor == nil { state.selectionAnchor = state.cursorIndex }
+                            } else {
+                                state.selectionAnchor = nil
+                            }
                             state.cursorIndex = mutableChars.count
                             store.setWidgetState(state, forPath: fieldPath, markDirty: true)
                             return true
                         case .backspace:
-                            if state.cursorIndex > 0 {
+                            if let sel = currentSel {
+                                state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
+                                mutableChars.removeSubrange(sel)
+                                state.cursorIndex = sel.lowerBound
+                                state.selectionAnchor = nil
+                                state.popup.dismissedAtPrefix = nil
+                                binding.wrappedValue = String(mutableChars)
+                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            } else if state.cursorIndex > 0 {
+                                state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
                                 mutableChars.remove(at: state.cursorIndex - 1)
                                 state.cursorIndex -= 1
                                 state.popup.dismissedAtPrefix = nil
@@ -615,7 +788,16 @@ public struct TextField: View, _PrimitiveView {
                             }
                             return true
                         case .delete:
-                            if state.cursorIndex < mutableChars.count {
+                            if let sel = currentSel {
+                                state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
+                                mutableChars.removeSubrange(sel)
+                                state.cursorIndex = sel.lowerBound
+                                state.selectionAnchor = nil
+                                state.popup.dismissedAtPrefix = nil
+                                binding.wrappedValue = String(mutableChars)
+                                store.setWidgetState(state, forPath: fieldPath, markDirty: true)
+                            } else if state.cursorIndex < mutableChars.count {
+                                state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
                                 mutableChars.remove(at: state.cursorIndex)
                                 state.popup.dismissedAtPrefix = nil
                                 binding.wrappedValue = String(mutableChars)
@@ -627,6 +809,12 @@ public struct TextField: View, _PrimitiveView {
                             store.markDirty()
                             return true
                         case .space where key.modifiers.isEmpty:
+                            state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
+                            if let sel = currentSel {
+                                mutableChars.removeSubrange(sel)
+                                state.cursorIndex = sel.lowerBound
+                                state.selectionAnchor = nil
+                            }
                             mutableChars.insert(" ", at: state.cursorIndex)
                             state.cursorIndex += 1
                             state.popup.isExplicit = false
@@ -635,6 +823,12 @@ public struct TextField: View, _PrimitiveView {
                             store.setWidgetState(state, forPath: fieldPath, markDirty: true)
                             return true
                         case .char(let ch) where key.modifiers.isEmpty || key.modifiers == [.shift]:
+                            state.pushUndo(text: binding.wrappedValue, cursor: state.cursorIndex)
+                            if let sel = currentSel {
+                                mutableChars.removeSubrange(sel)
+                                state.cursorIndex = sel.lowerBound
+                                state.selectionAnchor = nil
+                            }
                             mutableChars.insert(ch, at: state.cursorIndex)
                             state.cursorIndex += 1
                             state.popup.dismissedAtPrefix = nil
@@ -665,12 +859,29 @@ public struct TextField: View, _PrimitiveView {
 
 // MARK: - TextEditor (Multi-Line Code/SQL Editor with Line Numbers, Syntax Highlighting & Autocomplete)
 
+internal struct TextEditorUndoEntry {
+    var text: String
+    var cursorLine: Int
+    var cursorCol: Int
+}
+
 internal struct TextEditorWidgetState {
     var cursorLine: Int = 0
     var cursorCol: Int = 0
     var scrollRow: Int = 0
     var scrollCol: Int = 0
+    var undoStack: [TextEditorUndoEntry] = []
+    var redoStack: [TextEditorUndoEntry] = []
     var popup = AutocompletePopupState()
+
+    mutating func pushUndo(text: String, line: Int, col: Int) {
+        if undoStack.last?.text == text { return }
+        undoStack.append(TextEditorUndoEntry(text: text, cursorLine: line, cursorCol: col))
+        if undoStack.count > 64 {
+            undoStack.removeFirst()
+        }
+        redoStack.removeAll(keepingCapacity: true)
+    }
 }
 
 /// Multi-line text and code editor with line numbers, syntax highlighting hook, cursor navigation, and cursor-anchored autocomplete.
@@ -943,6 +1154,41 @@ public struct TextEditor: View, _PrimitiveView {
                         }
                     }
 
+                    // Bulk multi-line bracketed paste handler
+                    interactions.registerFocusedPasteHandler(for: targetFocusID) { pasted in
+                        let normalized = pasted.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+                        var editLines = binding.wrappedValue.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                        if editLines.isEmpty { editLines = [""] }
+                        state.cursorLine = max(0, min(editLines.count - 1, state.cursorLine))
+                        let lineChars = Array(editLines[state.cursorLine])
+                        state.cursorCol = max(0, min(lineChars.count, state.cursorCol))
+                        state.pushUndo(text: binding.wrappedValue, line: state.cursorLine, col: state.cursorCol)
+
+                        let leftPart = String(lineChars[0..<state.cursorCol])
+                        let rightPart = String(lineChars[state.cursorCol..<lineChars.count])
+                        let pastedLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+                        if pastedLines.count <= 1 {
+                            let piece = pastedLines.first ?? ""
+                            editLines[state.cursorLine] = leftPart + piece + rightPart
+                            state.cursorCol += piece.count
+                        } else {
+                            var replacement: [String] = []
+                            replacement.append(leftPart + pastedLines[0])
+                            if pastedLines.count > 2 {
+                                replacement.append(contentsOf: pastedLines[1..<(pastedLines.count - 1)])
+                            }
+                            let lastPiece = pastedLines.last ?? ""
+                            replacement.append(lastPiece + rightPart)
+                            editLines.replaceSubrange(state.cursorLine...state.cursorLine, with: replacement)
+                            state.cursorLine += pastedLines.count - 1
+                            state.cursorCol = lastPiece.count
+                        }
+                        state.popup.dismissedAtPrefix = nil
+                        binding.wrappedValue = editLines.joined(separator: "\n")
+                        store.setWidgetState(state, forPath: editorPath, markDirty: true)
+                        return true
+                    }
+
                     // Standard multi-line editor key handling
                     interactions.registerFocusedKeyHandler(for: targetFocusID) { key in
                         if key.isCtrlSpace {
@@ -961,11 +1207,50 @@ public struct TextEditor: View, _PrimitiveView {
                             }
                         }
 
+                        // Undo (Ctrl+Z) & Redo (Ctrl+Y)
+                        if key.modifiers == [.control] && key.key == .char("z") {
+                            if let prev = state.undoStack.popLast() {
+                                state.redoStack.append(TextEditorUndoEntry(text: binding.wrappedValue, cursorLine: state.cursorLine, cursorCol: state.cursorCol))
+                                binding.wrappedValue = prev.text
+                                state.cursorLine = prev.cursorLine
+                                state.cursorCol = prev.cursorCol
+                                store.setWidgetState(state, forPath: editorPath, markDirty: true)
+                            }
+                            return true
+                        }
+                        if key.modifiers == [.control] && key.key == .char("y") {
+                            if let next = state.redoStack.popLast() {
+                                state.undoStack.append(TextEditorUndoEntry(text: binding.wrappedValue, cursorLine: state.cursorLine, cursorCol: state.cursorCol))
+                                binding.wrappedValue = next.text
+                                state.cursorLine = next.cursorLine
+                                state.cursorCol = next.cursorCol
+                                store.setWidgetState(state, forPath: editorPath, markDirty: true)
+                            }
+                            return true
+                        }
+
                         var editLines = binding.wrappedValue.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
                         if editLines.isEmpty { editLines = [""] }
                         state.cursorLine = max(0, min(editLines.count - 1, state.cursorLine))
                         var lineChars = Array(editLines[state.cursorLine])
                         state.cursorCol = max(0, min(lineChars.count, state.cursorCol))
+
+                        // Delete previous word (Ctrl+W / Alt+Backspace)
+                        if (key.modifiers == [.control] && key.key == .char("w")) ||
+                           (key.modifiers == [.alt] && key.key == .backspace) {
+                            if state.cursorCol > 0 {
+                                state.pushUndo(text: binding.wrappedValue, line: state.cursorLine, col: state.cursorCol)
+                                var start = state.cursorCol
+                                while start > 0 && !AutocompleteContext.isIdentifierChar(lineChars[start - 1]) { start -= 1 }
+                                while start > 0 && AutocompleteContext.isIdentifierChar(lineChars[start - 1]) { start -= 1 }
+                                lineChars.removeSubrange(start..<state.cursorCol)
+                                editLines[state.cursorLine] = String(lineChars)
+                                state.cursorCol = start
+                                binding.wrappedValue = editLines.joined(separator: "\n")
+                                store.setWidgetState(state, forPath: editorPath, markDirty: true)
+                            }
+                            return true
+                        }
 
                         switch key.key {
                         case .left:
@@ -1019,6 +1304,7 @@ public struct TextEditor: View, _PrimitiveView {
                             return true
 
                         case .enter:
+                            state.pushUndo(text: binding.wrappedValue, line: state.cursorLine, col: state.cursorCol)
                             let leftPart = String(lineChars[0..<state.cursorCol])
                             let rightPart = String(lineChars[state.cursorCol..<lineChars.count])
                             editLines[state.cursorLine] = leftPart
@@ -1032,6 +1318,7 @@ public struct TextEditor: View, _PrimitiveView {
                             return true
 
                         case .backspace:
+                            state.pushUndo(text: binding.wrappedValue, line: state.cursorLine, col: state.cursorCol)
                             if state.cursorCol > 0 {
                                 lineChars.remove(at: state.cursorCol - 1)
                                 editLines[state.cursorLine] = String(lineChars)
@@ -1049,6 +1336,7 @@ public struct TextEditor: View, _PrimitiveView {
                             return true
 
                         case .delete:
+                            state.pushUndo(text: binding.wrappedValue, line: state.cursorLine, col: state.cursorCol)
                             if state.cursorCol < lineChars.count {
                                 lineChars.remove(at: state.cursorCol)
                                 editLines[state.cursorLine] = String(lineChars)
@@ -1062,6 +1350,7 @@ public struct TextEditor: View, _PrimitiveView {
                             return true
 
                         case .space where key.modifiers.isEmpty:
+                            state.pushUndo(text: binding.wrappedValue, line: state.cursorLine, col: state.cursorCol)
                             lineChars.insert(" ", at: state.cursorCol)
                             editLines[state.cursorLine] = String(lineChars)
                             state.cursorCol += 1
@@ -1072,6 +1361,7 @@ public struct TextEditor: View, _PrimitiveView {
                             return true
 
                         case .char(let ch) where key.modifiers.isEmpty || key.modifiers == [.shift]:
+                            state.pushUndo(text: binding.wrappedValue, line: state.cursorLine, col: state.cursorCol)
                             lineChars.insert(ch, at: state.cursorCol)
                             editLines[state.cursorLine] = String(lineChars)
                             state.cursorCol += 1

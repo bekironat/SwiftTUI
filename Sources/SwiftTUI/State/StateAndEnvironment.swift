@@ -371,6 +371,38 @@ public struct Binding<Value>: @unchecked Sendable {
     }
 }
 
+// MARK: - @Bindable (SwiftUI @Observable Binding Wrapper)
+
+/// A property wrapper type that supports creating bindings to the mutable properties of `@Observable` reference types.
+/// Matches SwiftUI's `@Bindable`.
+@propertyWrapper
+@dynamicMemberLookup
+public struct Bindable<Value: AnyObject> {
+    public var wrappedValue: Value
+
+    public init(wrappedValue: Value) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public init(_ wrappedValue: Value) {
+        self.wrappedValue = wrappedValue
+    }
+
+    public var projectedValue: Bindable<Value> {
+        self
+    }
+
+    public subscript<Subject>(dynamicMember keyPath: ReferenceWritableKeyPath<Value, Subject>) -> Binding<Subject> {
+        let obj = wrappedValue
+        return Binding<Subject>(
+            get: { obj[keyPath: keyPath] },
+            set: { newValue in
+                obj[keyPath: keyPath] = newValue
+            }
+        )
+    }
+}
+
 // MARK: - @State
 
 /// A persistent state property wrapper managed by `SwiftTUI`'s view reconciler.

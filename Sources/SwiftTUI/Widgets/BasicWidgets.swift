@@ -198,8 +198,9 @@ public struct Button: View, _PrimitiveView {
         let store = context.store
         let text = "[\(label)]"
         let width = UnicodeWidth.width(of: text)
+        let isEnabled = context.environment.isEnabled
 
-        if isFocusable {
+        if isFocusable && isEnabled {
             store.registerFocusable(pathID)
         }
 
@@ -211,15 +212,17 @@ public struct Button: View, _PrimitiveView {
                 },
                 render: { rect, buffer, interactions in
                     guard !rect.isEmpty else { return }
-                    if isFocusable {
+                    if isFocusable && isEnabled {
                         store.registerFocusableRect(rect, for: pathID)
                     }
-                    let isFocused = isFocusable && (store.activeFocusID == pathID)
-                    let fg: Color = isFocused ? .black : (roleColor ?? .brightCyan)
+                    let isFocused = isFocusable && isEnabled && (store.activeFocusID == pathID)
+                    let fg: Color = !isEnabled ? .brightBlack : (isFocused ? .black : (roleColor ?? .brightCyan))
                     let bg: Color = isFocused ? .brightCyan : context.environment.backgroundColor
-                    let style = CellStyle(fg: fg, bg: bg, modifiers: isFocused ? [.bold] : [])
+                    let style = CellStyle(fg: fg, bg: bg, modifiers: !isEnabled ? [.dim] : (isFocused ? [.bold] : []))
 
                     buffer.writeString(x: rect.minX, y: rect.minY, text, style: style, maxWidth: rect.width)
+
+                    guard isEnabled else { return }
 
                     if isFocusable {
                         interactions.registerFocusedKeyHandler(for: pathID) { key in
@@ -267,7 +270,10 @@ public struct Toggle: View, _PrimitiveView {
     internal func _buildNodes(context: BuildContext) -> [RenderNode] {
         let pathID = focusID ?? AnyHashable("\(context.path).Toggle[\(label)]")
         let store = context.store
-        store.registerFocusable(pathID)
+        let isEnabled = context.environment.isEnabled
+        if isEnabled {
+            store.registerFocusable(pathID)
+        }
 
         let display = isOn.wrappedValue ? "[✓] \(label)" : "[ ] \(label)"
         let width = UnicodeWidth.width(of: display)
@@ -281,11 +287,15 @@ public struct Toggle: View, _PrimitiveView {
                 },
                 render: { rect, buffer, interactions in
                     guard !rect.isEmpty else { return }
-                    store.registerFocusableRect(rect, for: pathID)
-                    let isFocused = (store.activeFocusID == pathID)
-                    let fg: Color = isFocused ? .brightYellow : (binding.wrappedValue ? .brightGreen : .white)
-                    let style = CellStyle(fg: fg, bg: context.environment.backgroundColor, modifiers: isFocused ? [.bold] : [])
+                    if isEnabled {
+                        store.registerFocusableRect(rect, for: pathID)
+                    }
+                    let isFocused = isEnabled && (store.activeFocusID == pathID)
+                    let fg: Color = !isEnabled ? .brightBlack : (isFocused ? .brightYellow : (binding.wrappedValue ? .brightGreen : .white))
+                    let style = CellStyle(fg: fg, bg: context.environment.backgroundColor, modifiers: !isEnabled ? [.dim] : (isFocused ? [.bold] : []))
                     buffer.writeString(x: rect.minX, y: rect.minY, display, style: style, maxWidth: rect.width)
+
+                    guard isEnabled else { return }
 
                     interactions.registerFocusedKeyHandler(for: pathID) { key in
                         if key.key == .enter || key.key == .space {

@@ -1364,5 +1364,265 @@ final class SwiftTUITests: XCTestCase {
 
         let cteRes = db.execute("WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM cnt WHERE x < 500) SELECT x FROM cnt;")
         XCTAssertEqual(cteRes.rows.count, 25)
+
+        // 11. Continuous, center-aligned scrollbar indicator (┃ thumb on │ track, no dashed/dotted ░ or misaligned ▐)
+        let scrollItems = (0..<30).map { "Item \($0)" }
+        let scrollHarness = TestHarness(
+            rootView: ScrollView(.vertical, showsIndicators: true) {
+                ForEach(scrollItems, id: \.self) { line in
+                    Text(line)
+                }
+            },
+            width: 20,
+            height: 6
+        )
+        let trackCol = (0..<6).compactMap { scrollHarness.buffer.cell(atX: 19, y: $0)?.symbol }
+        XCTAssertTrue(trackCol.contains("┃"), "Scrollbar thumb should use continuous heavy vertical ┃")
+        XCTAssertTrue(trackCol.contains("│"), "Scrollbar track should use continuous light vertical │")
+        XCTAssertFalse(trackCol.contains("░"), "Scrollbar should not use dashed/speckled ░")
+        XCTAssertFalse(trackCol.contains("▐"), "Scrollbar should not use off-center ▐")
+    }
+
+    // MARK: - 19. SwiftUI Core Completeness (Form, Section, DisclosureGroup, Label, Menu, ViewThatFits, Modifiers, @Bindable)
+
+    @Observable
+    final class BindableSettingsModel {
+        var username: String = "ada"
+        var notifications: Bool = true
+    }
+
+    func testSwiftUICompletenessContainersModifiersAndBindable() {
+        struct SettingsScreen: View {
+            @Bindable var model: BindableSettingsModel
+            @State var expanded = false
+            @State var showPopover = false
+            @State var menuResult = "none"
+            @State var disabledClicks = 0
+
+            var body: some View {
+                Form {
+                    Section("Account", footer: "Synced") {
+                        Label("Profile", icon: "★").badge(3)
+                        Toggle("Notifications", isOn: $model.notifications, id: "tgl.bind")
+                        Button("Blocked", id: "btn.disabled") {
+                            disabledClicks += 1
+                        }
+                        .disabled(true)
+                        DisclosureGroup("Advanced", isExpanded: $expanded, id: "disc.adv") {
+                            Text("Secret Option Revealed")
+                        }
+                        Menu("Actions", id: "menu.act", items: [
+                            ContextMenuItem("Deploy") { menuResult = "deployed" },
+                            ContextMenuItem("Rollback", role: .destructive) { menuResult = "rolledback" }
+                        ])
+                        Text("Menu:\(menuResult) Dis:\(disabledClicks)")
+                            .popover(isPresented: $showPopover, title: "Info") {
+                                Text("Popover Body Text")
+                            }
+                    }
+                }
+            }
+        }
+
+        let model = BindableSettingsModel()
+        let harness = TestHarness(rootView: SettingsScreen(model: model), width: 64, height: 18)
+
+        // 1. Form, Section, Label, Badge, @Bindable Toggle
+        XCTAssertTrue(harness.contains("Account"))
+        XCTAssertTrue(harness.contains("★ Profile"))
+        XCTAssertTrue(harness.contains(" 3 "))
+        XCTAssertTrue(harness.contains("[✓] Notifications"))
+
+        harness.activeFocusID = "tgl.bind"
+        harness.sendKey(.space)
+        XCTAssertFalse(model.notifications)
+
+        // 2. .disabled(true) prevents button activation
+        harness.activeFocusID = "btn.disabled"
+        harness.sendKey(.enter)
+        XCTAssertTrue(harness.contains("Dis:0"))
+
+        // 3. DisclosureGroup expands on Enter
+        XCTAssertFalse(harness.contains("Secret Option Revealed"))
+        harness.activeFocusID = "disc.adv"
+        harness.sendKey(.enter)
+        XCTAssertTrue(harness.contains("Secret Option Revealed"))
+
+        // 4. Menu opens and executes item
+        harness.activeFocusID = "menu.act"
+        harness.sendKey(.enter)
+        XCTAssertTrue(harness.contains("Deploy"))
+        harness.sendKey(.enter)
+        XCTAssertTrue(harness.contains("Menu:deployed"))
+
+        // 5. ViewThatFits adapts to narrow vs wide terminal
+        let responsive = ViewThatFits(in: .horizontal) {
+            Text("Very Wide Detailed Status Bar Label")
+            Text("Compact")
+        }
+        let wideHarness = TestHarness(rootView: responsive, width: 50, height: 2)
+        XCTAssertTrue(wideHarness.contains("Very Wide Detailed Status Bar Label"))
+        let narrowHarness = TestHarness(rootView: responsive, width: 12, height: 2)
+        XCTAssertTrue(narrowHarness.contains("Compact"))
+
+        // 6. ContentUnavailableView, .overlay, .hidden
+        let emptyHarness = TestHarness(
+            rootView: ContentUnavailableView.search(text: "foo")
+                .overlay(alignment: .topTrailing) { Text("TAG") },
+            width: 48,
+            height: 8
+        )
+        XCTAssertTrue(emptyHarness.contains("No Results for \"foo\""))
+        XCTAssertTrue(emptyHarness.contains("TAG"))
+
+        let hiddenHarness = TestHarness(rootView: Text("Invisible").hidden(), width: 20, height: 2)
+        XCTAssertFalse(hiddenHarness.contains("Invisible"))
+    }
+
+    // MARK: - 20. Pro TUI Editing (Selection, Undo/Redo, Word-Jump, Bulk Paste), LogView & OSC 11 Probing
+
+    func testProEditingLogViewAndOSC11ColorScheme() {
+        // 1. TextField bulk paste, Ctrl+A select-all, Ctrl+X cut to clipboard, Ctrl+Z undo, Ctrl+Y redo, Ctrl+W delete word
+        struct EditHost: View {
+            @State var line = ""
+            @State var doc = "hello world"
+            var body: some View {
+                VStack(alignment: .leading, spacing: 1) {
+                    TextField("Input", text: $line, id: "tf.pro")
+                    Text("LINE:[\(line)]")
+                    TextEditor(text: $doc, id: "te.pro")
+                    Text("DOC:[\(doc.replacingOccurrences(of: "\n", with: "|"))]")
+                }
+            }
+        }
+
+        let harness = TestHarness(rootView: EditHost(), width: 60, height: 12)
+        harness.activeFocusID = "tf.pro"
+
+        // Bulk paste directly into TextField
+        harness.application.handleEvent(.paste("alpha beta gamma"))
+        XCTAssertTrue(harness.contains("LINE:[alpha beta gamma]"))
+
+        // Ctrl+W deletes previous word ("gamma")
+        harness.sendKey(.char("w"), modifiers: [.control])
+        XCTAssertTrue(harness.contains("LINE:[alpha beta ]"))
+
+        // Ctrl+Z undoes the word deletion
+        harness.sendKey(.char("z"), modifiers: [.control])
+        XCTAssertTrue(harness.contains("LINE:[alpha beta gamma]"))
+
+        // Ctrl+Y redoes the word deletion
+        harness.sendKey(.char("y"), modifiers: [.control])
+        XCTAssertTrue(harness.contains("LINE:[alpha beta ]"))
+
+        // Ctrl+A select all + Ctrl+X cut to OSC-52 clipboard
+        harness.sendKey(.char("a"), modifiers: [.control])
+        harness.sendKey(.char("x"), modifiers: [.control])
+        XCTAssertTrue(harness.contains("LINE:[]"))
+        XCTAssertEqual(TerminalClipboard.shared.lastCopiedText, "alpha beta ")
+
+        // 2. TextEditor multi-line bulk paste & Undo/Redo
+        harness.activeFocusID = "te.pro"
+        harness.application.handleEvent(.paste("A\nB"))
+        XCTAssertTrue(harness.contains("DOC:[A|Bhello world]"))
+        harness.sendKey(.char("z"), modifiers: [.control])
+        XCTAssertTrue(harness.contains("DOC:[hello world]"))
+
+        // 3. LogView with ANSI SGR parsing, auto-tail & filtering
+        let logLines = (1...20).map { i in
+            i % 2 == 0
+                ? "\u{1B}[1;31mERROR\u{1B}[0m request #\(i) failed"
+                : "\u{1B}[32mINFO\u{1B}[0m request #\(i) ok"
+        }
+        let logHarness = TestHarness(
+            rootView: LogView(lines: logLines, showLineNumbers: true, autoFollow: true, id: "log.main"),
+            width: 48,
+            height: 5
+        )
+        // Auto-follow starts at bottom (lines 16..20)
+        XCTAssertTrue(logHarness.contains("request #20 failed"))
+        XCTAssertFalse(logHarness.contains("request #1 ok"))
+
+        // Verify ANSI SGR parser applied red bold to "ERROR"
+        let parsedSpans = ANSISGRParser.parse("\u{1B}[1;31mERROR\u{1B}[0m ok")
+        XCTAssertEqual(parsedSpans.first?.text, "ERROR")
+        XCTAssertEqual(parsedSpans.first?.style.fg, .red)
+        XCTAssertTrue(parsedSpans.first?.style.modifiers.contains(.bold) ?? false)
+
+        // Filtering shows only matching entries
+        let filteredLog = TestHarness(
+            rootView: LogView(lines: logLines, filter: "ERROR", autoFollow: false),
+            width: 48,
+            height: 5
+        )
+        XCTAssertTrue(filteredLog.contains("request #2 failed"))
+        XCTAssertFalse(filteredLog.contains("request #1 ok"))
+
+        // 4. OSC 11 terminal light/dark background color scheme parsing
+        XCTAssertEqual(TerminalCapabilities.parseOSC11ColorScheme("\u{1B}]11;rgb:1e1e/1e1e/2e2e\u{1B}\\"), .dark)
+        XCTAssertEqual(TerminalCapabilities.parseOSC11ColorScheme("\u{1B}]11;rgb:f8f8/f9f9/fcfc\u{07}"), .light)
+        XCTAssertEqual(TerminalCapabilities.detectColorScheme(environment: ["COLORFGBG": "0;15"]), .light)
+        XCTAssertEqual(TerminalCapabilities.detectColorScheme(environment: ["COLORFGBG": "15;0"]), .dark)
+    }
+
+    // MARK: - 21. End-to-End Verification of New Features inside SwiftTUIGallery & SwiftGrip
+
+    func testNewFeaturesInGalleryAndSwiftGrip() throws {
+        // 1. SwiftTUIGallery: open SwiftUI & Ops category via Ctrl+8, interact with SecureField, DisclosureGroup, Menu, LogView, CommandPalette
+        let galleryVM = GalleryViewModel()
+        let gallery = TestHarness(rootView: GalleryMainView(viewModel: galleryVM), width: 120, height: 34)
+
+        gallery.sendKey(.char("8"), modifiers: [.control])
+        XCTAssertEqual(galleryVM.selectedCategory, .swiftUIAndOps)
+        XCTAssertTrue(gallery.contains("SwiftUI Containers & Controls"))
+        XCTAssertTrue(gallery.contains("🔐 API Security & Settings"))
+        XCTAssertTrue(gallery.contains("••••••••••••••"))
+        XCTAssertFalse(gallery.contains("sk-live-987654"), "SecureField must mask API token in Gallery")
+        XCTAssertTrue(gallery.contains("ANSI Streaming LogView"))
+        XCTAssertTrue(gallery.contains("DiffRenderer frame delta"))
+
+        // Expand DisclosureGroup to reveal ViewThatFits + ProgressView
+        gallery.activeFocusID = "gallery.disc.adv"
+        gallery.sendKey(.enter)
+        XCTAssertTrue(gallery.contains("Responsive ViewThatFits: Full-Width Telemetry Active"))
+        XCTAssertTrue(gallery.contains("Syncing 72%"))
+
+        // Open Menu and execute "Rotate Key"
+        gallery.activeFocusID = "gallery.menu.actions"
+        gallery.sendKey(.enter)
+        XCTAssertTrue(gallery.contains("Rotate Key"))
+        gallery.sendKey(.enter)
+        XCTAssertEqual(galleryVM.menuActionStatus, "Rotated")
+        XCTAssertTrue(gallery.contains("Status: Rotated"))
+
+        // Open CommandPalette via Ctrl+P, fuzzy-search "catppuccin", execute theme switch
+        gallery.sendKey(.char("p"), modifiers: [.control])
+        XCTAssertTrue(gallery.contains("Command Palette"))
+        gallery.type("catp")
+        gallery.sendKey(.enter)
+        XCTAssertEqual(galleryVM.activeTheme, .catppuccinMocha)
+        XCTAssertTrue(gallery.contains("Theme: Catppuccin Mocha"))
+
+        // 2. SwiftGrip: CommandPalette (Ctrl+P) -> switch to Logs tab (LogView + SearchField) + Pro TextEditor Undo/Paste
+        let db = try SQLiteDatabase(path: ":memory:", seedDemoIfEmpty: true)
+        let gripVM = SwiftGripViewModel(database: db)
+        let grip = TestHarness(rootView: SwiftGripMainView(viewModel: gripVM), width: 120, height: 34)
+
+        // Test bulk paste & Ctrl+Z undo directly in SwiftGrip's SQL Console
+        let originalSQL = gripVM.sqlEditorText
+        grip.activeFocusID = SwiftGripViewModel.FocusTarget.sqlEditor
+        grip.application.handleEvent(.paste("-- Pasted SQL Header\n"))
+        XCTAssertTrue(gripVM.sqlEditorText.contains("-- Pasted SQL Header"))
+        grip.sendKey(.char("z"), modifiers: [.control])
+        XCTAssertEqual(gripVM.sqlEditorText, originalSQL)
+
+        // Open CommandPalette via Ctrl+P and switch to Streaming Logs tab
+        grip.sendKey(.char("p"), modifiers: [.control])
+        XCTAssertTrue(grip.contains("Command Palette"))
+        grip.type("logs")
+        grip.sendKey(.enter)
+        XCTAssertEqual(gripVM.activeTopTab, .logs)
+        XCTAssertTrue(grip.contains("Connected to SQLite"))
+        XCTAssertTrue(grip.contains("🔍"))
     }
 }

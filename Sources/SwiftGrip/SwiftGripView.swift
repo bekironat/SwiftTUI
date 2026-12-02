@@ -12,6 +12,7 @@ public final class SwiftGripViewModel {
         case ddl = "ddl"
         case explain = "explain"
         case analytics = "analytics"
+        case logs = "logs"
     }
 
     public enum FocusTarget: String, Hashable, Sendable {
@@ -59,8 +60,11 @@ public final class SwiftGripViewModel {
     public var lastExecutionMs: Double = 0.0
 
     public var showCommandPalette: Bool = false
+    public var showQuickCommandPalette: Bool = false
     public var showHelpModal: Bool = false
     public var paletteQuery: String = ""
+    public var logFilterText: String = ""
+    public var activeTheme: Theme = .dark
 
     public init(database: SQLiteDatabase) {
         self.database = database
@@ -507,8 +511,12 @@ public struct SwiftGripMainView: View {
         .keyboardShortcut("s", modifiers: [.control]) {
             viewModel.commitStagedChanges()
         }
-        .keyboardShortcut("z", modifiers: [.control]) {
-            viewModel.revertStagedChanges()
+        .onKeyPress { key in
+            if key.modifiers == [.control] && key.key == .char("z") && !viewModel.stagedEdits.isEmpty {
+                viewModel.revertStagedChanges()
+                return true
+            }
+            return false
         }
         .keyboardShortcut("k", modifiers: [.control]) {
             viewModel.paletteQuery = ""
@@ -539,6 +547,33 @@ public struct SwiftGripMainView: View {
         ) {
             helpModalSheet
         }
+        .theme(viewModel.activeTheme)
+        .commandPalette(
+            isPresented: Binding(
+                get: { viewModel.showQuickCommandPalette },
+                set: { viewModel.showQuickCommandPalette = $0 }
+            ),
+            commands: [
+                CommandPaletteItem(title: "Run SQL Console Query", category: "SQL", shortcutHint: "F5") {
+                    viewModel.executeConsoleSQL()
+                },
+                CommandPaletteItem(title: "Refresh Database Schema", category: "Schema") {
+                    viewModel.refreshSchema()
+                },
+                CommandPaletteItem(title: "Open Streaming Logs Tab", category: "View") {
+                    viewModel.activeTopTab = .logs
+                },
+                CommandPaletteItem(title: "Open Visual Analytics Tab", category: "View") {
+                    viewModel.activeTopTab = .analytics
+                },
+                CommandPaletteItem(title: "Theme: Catppuccin Mocha", category: "Theme") {
+                    viewModel.activeTheme = .catppuccinMocha
+                },
+                CommandPaletteItem(title: "Theme: Default Dark", category: "Theme") {
+                    viewModel.activeTheme = .dark
+                }
+            ]
+        )
     }
 
     // MARK: - Subviews
@@ -619,7 +654,8 @@ public struct SwiftGripMainView: View {
                     .init(id: SwiftGripViewModel.TopTab.console, title: "SQL Console", icon: "📝", badge: "F5"),
                     .init(id: SwiftGripViewModel.TopTab.ddl, title: "DDL (\(viewModel.activeTableName))", icon: "📜"),
                     .init(id: SwiftGripViewModel.TopTab.explain, title: "Query Plan", icon: "🧭"),
-                    .init(id: SwiftGripViewModel.TopTab.analytics, title: "Analytics", icon: "📈")
+                    .init(id: SwiftGripViewModel.TopTab.analytics, title: "Analytics", icon: "📈"),
+                    .init(id: SwiftGripViewModel.TopTab.logs, title: "Logs", icon: "📋")
                 ],
                 selection: Binding(
                     get: { viewModel.activeTopTab },
@@ -694,6 +730,20 @@ public struct SwiftGripMainView: View {
                         }
                     }
                     .padding(.horizontal, 1)
+                case .logs:
+                    VStack(alignment: .leading, spacing: 0) {
+                        SearchField("Filter SQL logs...", text: Binding(
+                            get: { viewModel.logFilterText },
+                            set: { viewModel.logFilterText = $0 }
+                        ), id: "swiftgrip.logs.filter")
+                        LogView(
+                            lines: viewModel.serviceLogs,
+                            filter: viewModel.logFilterText,
+                            showLineNumbers: true,
+                            autoFollow: true,
+                            id: "swiftgrip.logs.viewer"
+                        )
+                    }
                 }
             }
         }

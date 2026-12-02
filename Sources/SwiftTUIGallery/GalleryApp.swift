@@ -12,18 +12,20 @@ public enum GalleryCategory: String, CaseIterable, Identifiable, Sendable {
     case charts = "Charts & Gauges"
     case modals = "Modals & Overlays"
     case navigation = "Navigation & Animations"
+    case swiftUIAndOps = "SwiftUI & Ops"
 
     public var id: String { rawValue }
 
     public var icon: String {
         switch self {
-        case .typography:   return "🔤"
-        case .layout:       return "📐"
-        case .inputs:       return "📝"
-        case .treeAndTable: return "📊"
-        case .charts:       return "📈"
-        case .modals:       return "🪟"
-        case .navigation:   return "🧭"
+        case .typography:    return "🔤"
+        case .layout:        return "📐"
+        case .inputs:        return "📝"
+        case .treeAndTable:  return "📊"
+        case .charts:        return "📈"
+        case .modals:        return "🪟"
+        case .navigation:    return "🧭"
+        case .swiftUIAndOps: return "⚡"
         }
     }
 }
@@ -96,6 +98,23 @@ public final class GalleryViewModel {
     public var springTargetProgress: Double = 0.72
     public var appearEventCount: Int = 0
 
+    // SwiftUI & Ops state (Form, Section, SecureField, DisclosureGroup, Menu, Popover, LogView, CommandPalette, Theme)
+    public var apiSecret: String = "sk-live-987654"
+    public var disclosureExpanded: Bool = false
+    public var showPopover: Bool = false
+    public var menuActionStatus: String = "Idle"
+    public var showCommandPalette: Bool = false
+    public var activeTheme: Theme = .dark
+    public var logFilter: String = ""
+    public var sampleLogs: [String] = [
+        "\u{1B}[36m14:01:02\u{1B}[0m \u{1B}[32mINFO\u{1B}[0m  SwiftTUI engine initialized (TrueColor + DECSET 2026)",
+        "\u{1B}[36m14:01:03\u{1B}[0m \u{1B}[32mINFO\u{1B}[0m  Mounted 8 gallery categories + CommandPalette (Ctrl+P)",
+        "\u{1B}[36m14:01:04\u{1B}[0m \u{1B}[33mWARN\u{1B}[0m  Simulated high latency spike (42ms) on cache node",
+        "\u{1B}[36m14:01:05\u{1B}[0m \u{1B}[1;31mERROR\u{1B}[0m Connection pool exhausted; retrying with backoff",
+        "\u{1B}[36m14:01:06\u{1B}[0m \u{1B}[32mINFO\u{1B}[0m  Recovered cleanly — auto-tail following live stream",
+        "\u{1B}[36m14:01:07\u{1B}[0m \u{1B}[35mDEBUG\u{1B}[0m DiffRenderer frame delta: 0 bytes (no-op skip)"
+    ]
+
     public init() {}
 
     public func randomizeCharts() {
@@ -158,6 +177,31 @@ public struct GalleryMainView: View {
         .keyboardShortcut("5", modifiers: [.control]) { viewModel.selectedCategory = .charts }
         .keyboardShortcut("6", modifiers: [.control]) { viewModel.selectedCategory = .modals }
         .keyboardShortcut("7", modifiers: [.control]) { viewModel.selectedCategory = .navigation }
+        .keyboardShortcut("8", modifiers: [.control]) { viewModel.selectedCategory = .swiftUIAndOps }
+        .theme(viewModel.activeTheme)
+        .commandPalette(
+            isPresented: Binding(
+                get: { viewModel.showCommandPalette },
+                set: { viewModel.showCommandPalette = $0 }
+            ),
+            commands: [
+                CommandPaletteItem(title: "Open SwiftUI & Ops Showcase", category: "Navigate", shortcutHint: "^8") {
+                    viewModel.selectedCategory = .swiftUIAndOps
+                },
+                CommandPaletteItem(title: "Switch Theme: Catppuccin Mocha", category: "Theme") {
+                    viewModel.activeTheme = .catppuccinMocha
+                },
+                CommandPaletteItem(title: "Switch Theme: Dracula", category: "Theme") {
+                    viewModel.activeTheme = .dracula
+                },
+                CommandPaletteItem(title: "Switch Theme: Dark", category: "Theme") {
+                    viewModel.activeTheme = .dark
+                },
+                CommandPaletteItem(title: "Append Log Entry", category: "Ops") {
+                    viewModel.sampleLogs.append("\u{1B}[36m14:01:08\u{1B}[0m \u{1B}[32mINFO\u{1B}[0m  CommandPalette action executed")
+                }
+            ]
+        )
         .sheet(
             isPresented: Binding(
                 get: { viewModel.isSheetPresented },
@@ -264,6 +308,8 @@ public struct GalleryMainView: View {
                     modalsPreview
                 case .navigation:
                     navigationPreview
+                case .swiftUIAndOps:
+                    swiftUIAndOpsPreview
                 }
             }
         }
@@ -1057,6 +1103,74 @@ public struct GalleryMainView: View {
             }
             .padding(1)
         }
+    }
+
+    @ViewBuilder
+    private var swiftUIAndOpsPreview: some View {
+        Form(spacing: 1) {
+            Section("SwiftUI Containers & Controls", footer: "Theme: \(viewModel.activeTheme.name) | Ctrl+P: CommandPalette") {
+                Label("API Security & Settings", icon: "🔐").badge(3)
+
+                HStack(spacing: 2) {
+                    Text("Token:")
+                        .bold()
+                    SecureField("Enter secret...", text: Binding(
+                        get: { viewModel.apiSecret },
+                        set: { viewModel.apiSecret = $0 }
+                    ), id: "gallery.sec.token")
+                    .frame(width: 24)
+
+                    Menu("Actions", id: "gallery.menu.actions", items: [
+                        ContextMenuItem("Rotate Key") { viewModel.menuActionStatus = "Rotated" },
+                        ContextMenuItem("Revoke Key", role: .destructive) { viewModel.menuActionStatus = "Revoked" }
+                    ])
+
+                    Button("Disabled", id: "gallery.btn.disabled") {}
+                        .disabled(true)
+
+                    Text("Status: \(viewModel.menuActionStatus)")
+                        .foregroundStyle(.brightGreen)
+                        .popover(isPresented: Binding(
+                            get: { viewModel.showPopover },
+                            set: { viewModel.showPopover = $0 }
+                        ), title: "Popover") {
+                            Text("Anchored Popover Content")
+                        }
+                }
+
+                DisclosureGroup(
+                    "Advanced Diagnostics",
+                    isExpanded: Binding(
+                        get: { viewModel.disclosureExpanded },
+                        set: { viewModel.disclosureExpanded = $0 }
+                    ),
+                    id: "gallery.disc.adv"
+                ) {
+                    ViewThatFits(in: .horizontal) {
+                        Text("Responsive ViewThatFits: Full-Width Telemetry Active")
+                            .foregroundStyle(.brightCyan)
+                        Text("Compact Mode")
+                    }
+                    ProgressView("Syncing", value: 0.72)
+                }
+            }
+
+            Section("ANSI Streaming LogView (Auto-Tail + Aligned Scrollbar)") {
+                SearchField("Filter logs...", text: Binding(
+                    get: { viewModel.logFilter },
+                    set: { viewModel.logFilter = $0 }
+                ), id: "gallery.log.filter")
+                LogView(
+                    lines: viewModel.sampleLogs,
+                    filter: viewModel.logFilter,
+                    showLineNumbers: true,
+                    autoFollow: true,
+                    id: "gallery.log.stream"
+                )
+                .frame(height: 5)
+            }
+        }
+        .padding(1)
     }
 
     @ViewBuilder

@@ -562,20 +562,20 @@ public struct ScrollView<Content: View>: View, _PrimitiveView {
                         contentNode.render(in: virtualRect, buffer: &buf, interactions: interactions)
                     }
 
-                    // Draw vertical scrollbar if needed
+                    // Draw vertical scrollbar if needed (continuous, center-aligned ┃ on │)
                     if needsVScrollbar {
-                        let trackX = rect.maxX - 1
-                        let trackH = rect.height
-                        let thumbH = max(1, (trackH * viewportHeight) / max(1, contentSize.height))
-                        let thumbTravel = max(0, trackH - thumbH)
-                        let thumbY = maxOffsetY > 0 ? (offset.y * thumbTravel) / maxOffsetY : 0
-
-                        for row in 0..<trackH {
-                            let isThumb = row >= thumbY && row < (thumbY + thumbH)
-                            let sym = isThumb ? "▐" : "░"
-                            let fg: Color = isThumb ? .brightCyan : .brightBlack
-                            buffer.setCell(x: trackX, y: rect.minY + row, symbol: sym, style: CellStyle(fg: fg))
-                        }
+                        let theme = context.environment.theme
+                        buffer.drawVerticalScrollbar(
+                            x: rect.maxX - 1,
+                            y: rect.minY,
+                            height: rect.height,
+                            contentLength: contentSize.height,
+                            viewportLength: viewportHeight,
+                            offset: offset.y,
+                            style: .line,
+                            thumbStyle: CellStyle(fg: theme.accent),
+                            trackStyle: CellStyle(fg: theme.muted)
+                        )
                     }
 
                     // Register mouse wheel scrolling
