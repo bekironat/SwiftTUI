@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 // MARK: - Color Capability & Automatic Color Degradation
 
@@ -214,6 +219,127 @@ public struct TerminalCapabilities: Equatable, Hashable, Sendable {
             }
         }
         return .dark
+    }
+
+    /// Parses a Primary Device Attributes (`DA1`) response (e.g. `\e[?62;4;22c`) and returns `true` if Sixel graphics (`;4`) is supported.
+    public static func parseDA1SupportsSixel(_ response: String) -> Bool {
+        guard let start = response.range(of: "\u{1B}[?") else { return false }
+        let tail = response[start.upperBound...]
+        guard let endIdx = tail.firstIndex(of: "c") else { return false }
+        let params = tail[..<endIdx].split(separator: ";").compactMap { Int($0) }
+        return params.contains(4)
+    }
+
+    /// Parses an `XTVERSION` response (`\eP>|TerminalName 1.2.3\e\\`) and returns the terminal emulator name/version string.
+    public static func parseXTVERSION(_ response: String) -> String? {
+        guard let start = response.range(of: "\u{1B}P>|") else { return nil }
+        let tail = response[start.upperBound...]
+        if let st = tail.range(of: "\u{1B}\\") {
+            return String(tail[..<st.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let bel = tail.firstIndex(of: "\u{07}") {
+            return String(tail[..<bel]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    /// Parses an `OSC 10` (foreground) or `OSC 11` (background) `rgb:RRRR/GGGG/BBBB` response into a 24-bit `Color`.
+    public static func parseOSCColor(_ response: String, oscCode: Int) -> Color? {
+        let marker = "]\(oscCode);"
+        guard let markerRange = response.range(of: marker) else { return nil }
+        let afterMarker = response[markerRange.upperBound...]
+        guard let rgbRange = afterMarker.range(of: "rgb:") else { return nil }
+        let cleaned = afterMarker[rgbRange.upperBound...].prefix { $0.isHexDigit || $0 == "/" }
+        let parts = cleaned.split(separator: "/")
+        guard parts.count == 3 else { return nil }
+
+        func toByte(_ hex: Substring) -> UInt8? {
+            guard !hex.isEmpty, let val = UInt32(hex, radix: 16) else { return nil }
+            let maxVal = pow(16.0, Double(hex.count)) - 1.0
+            guard maxVal > 0 else { return nil }
+            return UInt8(clamping: Int((Double(val) / maxVal * 255.0).rounded()))
+        }
+
+        guard let r = toByte(parts[0]), let g = toByte(parts[1]), let b = toByte(parts[2]) else { return nil }
+        return .rgb(r, g, b)
+    }
+
+    /// Result of an active TTY capability probe (`OSC 10`, `OSC 11`, `DA1`, `XTVERSION`).
+    public struct ProbeResult: Equatable, Sendable {
+        public var colorScheme: ColorScheme
+        public var foregroundColor: Color?
+        public var backgroundColor: Color?
+        public var supportsSixel: Bool
+        public var terminalVersion: String?
+
+        public init(
+            colorScheme: ColorScheme = .dark,
+            foregroundColor: Color? = nil,
+            backgroundColor: Color? = nil,
+            supportsSixel: Bool = false,
+            terminalVersion: String? = nil
+        ) {
+            self.colorScheme = colorScheme
+            self.foregroundColor = foregroundColor
+            self.backgroundColor = backgroundColor
+            self.supportsSixel = supportsSixel
+            self.terminalVersion = terminalVersion
+        }
+    }
+
+    /// Actively probes the connected TTY using `OSC 10;?`, `OSC 11;?`, `XTVERSION` (`CSI > 0 q`), and `DA1` (`CSI c`)
+    /// with a short non-blocking timeout. Safe to call in non-TTY / CI environments (returns env-based defaults immediately).
+    public static func probeTTY(timeoutMs: Int = 60) -> ProbeResult {
+        var result = ProbeResult(colorScheme: detectColorScheme())
+        #if canImport(Darwin) || canImport(Glibc)
+        guard isatty(STDIN_FILENO) != 0 && isatty(STDOUT_FILENO) != 0 else {
+            return result
+        }
+        var orig = termios()
+        guard tcgetattr(STDIN_FILENO, &orig) == 0 else { return result }
+        var raw = orig
+        cfmakeraw(&raw)
+        tcsetattr(STDIN_FILENO, TCSANOW, &raw)
+        defer {
+            tcsetattr(STDIN_FILENO, TCSANOW, &orig)
+        }
+
+        let query = "\u{1B}]10;?\u{07}\u{1B}]11;?\u{07}\u{1B}[>0q\u{1B}[c"
+        _ = query.withCString { ptr in
+            write(STDOUT_FILENO, ptr, strlen(ptr))
+        }
+
+        var collected: [UInt8] = []
+        let deadline = Date().timeIntervalSinceReferenceDate + Double(max(10, timeoutMs)) / 1000.0
+        while Date().timeIntervalSinceReferenceDate < deadline {
+            let remainingMs = max(1, Int((deadline - Date().timeIntervalSinceReferenceDate) * 1000.0))
+            var pfd = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pfd, 1, Int32(remainingMs))
+            if ready > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
+                var buf = [UInt8](repeating: 0, count: 1024)
+                let n = read(STDIN_FILENO, &buf, buf.count)
+                if n > 0 {
+                    collected.append(contentsOf: buf[0..<n])
+                    let str = String(decoding: collected, as: UTF8.self)
+                    if str.contains("c") && str.contains("\u{1B}[?") {
+                        break // DA1 was sent last; response complete
+                    }
+                }
+            } else {
+                break
+            }
+        }
+
+        let response = String(decoding: collected, as: UTF8.self)
+        if let scheme = parseOSC11ColorScheme(response) {
+            result.colorScheme = scheme
+        }
+        result.foregroundColor = parseOSCColor(response, oscCode: 10)
+        result.backgroundColor = parseOSCColor(response, oscCode: 11)
+        result.supportsSixel = parseDA1SupportsSixel(response)
+        result.terminalVersion = parseXTVERSION(response)
+        #endif
+        return result
     }
 }
 

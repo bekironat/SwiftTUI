@@ -4,13 +4,18 @@ import Foundation
 public struct DiffRenderer: Sendable {
     public var useSynchronizedOutput: Bool
     public var colorCapability: ColorCapability
+    /// Enables hardware terminal scroll-region optimization (`DECSTBM` `CSI top;bottom r` + `CSI n S`/`T`)
+    /// when a contiguous block of rows scrolls vertically, dramatically reducing SSH bandwidth.
+    public var useScrollRegionOptimization: Bool
 
     public init(
         useSynchronizedOutput: Bool = true,
-        colorCapability: ColorCapability = .trueColor
+        colorCapability: ColorCapability = .trueColor,
+        useScrollRegionOptimization: Bool = true
     ) {
         self.useSynchronizedOutput = useSynchronizedOutput
         self.colorCapability = colorCapability
+        self.useScrollRegionOptimization = useScrollRegionOptimization
     }
 
     /// Generates the ANSI escape sequence string required to update the terminal screen.
@@ -54,7 +59,48 @@ public struct DiffRenderer: Sendable {
         let w = current.width
         let h = current.height
         let curCells = current.cells
-        let prevCells = previous?.cells
+        var prevCells = previous?.cells
+
+        // Hardware DECSTBM scroll-region optimization: detect full-width vertical row shifts
+        if useScrollRegionOptimization, !sizeChanged, var shiftedPrev = prevCells, h >= 6, w > 0 {
+            if let scrollOp = Self.detectVerticalScrollRegion(previous: shiftedPrev, current: curCells, width: w, height: h) {
+                // Reset SGR before scrolling so blanked rows inherit default attributes
+                out.append("\u{1B}[0m")
+                // Set scrolling region (1-indexed inclusive)
+                out.append("\u{1B}[\(scrollOp.top + 1);\(scrollOp.bottom + 1)r")
+                if scrollOp.delta > 0 {
+                    // Content scrolled UP by `delta` rows (CSI <n> S)
+                    out.append("\u{1B}[\(scrollOp.top + 1);1H\u{1B}[\(scrollOp.delta)S")
+                    for y in scrollOp.top...(scrollOp.bottom - scrollOp.delta) {
+                        let dst = y * w
+                        let src = (y + scrollOp.delta) * w
+                        shiftedPrev[dst..<(dst + w)] = shiftedPrev[src..<(src + w)]
+                    }
+                    for y in (scrollOp.bottom - scrollOp.delta + 1)...scrollOp.bottom {
+                        let dst = y * w
+                        for x in 0..<w { shiftedPrev[dst + x] = .empty }
+                    }
+                } else {
+                    // Content scrolled DOWN by `-delta` rows (CSI <n> T)
+                    let shift = -scrollOp.delta
+                    out.append("\u{1B}[\(scrollOp.top + 1);1H\u{1B}[\(shift)T")
+                    for y in stride(from: scrollOp.bottom, through: scrollOp.top + shift, by: -1) {
+                        let dst = y * w
+                        let src = (y - shift) * w
+                        shiftedPrev[dst..<(dst + w)] = shiftedPrev[src..<(src + w)]
+                    }
+                    for y in scrollOp.top..<(scrollOp.top + shift) {
+                        let dst = y * w
+                        for x in 0..<w { shiftedPrev[dst + x] = .empty }
+                    }
+                }
+                // Reset scroll region to full screen
+                out.append("\u{1B}[r")
+                prevCells = shiftedPrev
+                trackedX = -1
+                trackedY = -1
+            }
+        }
 
         for y in 0..<h {
             let rowBase = y * w
@@ -166,6 +212,75 @@ public struct DiffRenderer: Sendable {
         }
 
         return out
+    }
+
+    private struct ScrollRegionOp {
+        let top: Int
+        let bottom: Int
+        let delta: Int // > 0 means content moved UP (CSI S), < 0 means content moved DOWN (CSI T)
+    }
+
+    /// Detects if a contiguous full-width vertical band shifted up or down by `delta` rows between frames.
+    private static func detectVerticalScrollRegion(
+        previous: [Cell],
+        current: [Cell],
+        width w: Int,
+        height h: Int
+    ) -> ScrollRegionOp? {
+        // Compute quick per-row hashes to compare rows in O(1)
+        func rowMatches(_ prevRow: Int, _ curRow: Int) -> Bool {
+            let pBase = prevRow * w
+            let cBase = curRow * w
+            for x in 0..<w {
+                if previous[pBase + x] != current[cBase + x] { return false }
+            }
+            return true
+        }
+
+        // Find first and last rows that changed
+        var firstChanged = -1
+        var lastChanged = -1
+        for y in 0..<h {
+            if !rowMatches(y, y) {
+                if firstChanged == -1 { firstChanged = y }
+                lastChanged = y
+            }
+        }
+
+        let bandHeight = lastChanged - firstChanged + 1
+        guard firstChanged >= 0, bandHeight >= 5 else { return nil }
+
+        let maxDelta = min(bandHeight / 2, 12)
+        var bestOp: ScrollRegionOp? = nil
+        var bestMatches = 0
+
+        for shift in 1...maxDelta {
+            // Check scroll UP (current[y] == previous[y + shift])
+            var upMatches = 0
+            for y in firstChanged...(lastChanged - shift) {
+                if rowMatches(y + shift, y) { upMatches += 1 }
+            }
+            if upMatches > bestMatches {
+                bestMatches = upMatches
+                bestOp = ScrollRegionOp(top: firstChanged, bottom: lastChanged, delta: shift)
+            }
+
+            // Check scroll DOWN (current[y] == previous[y - shift])
+            var downMatches = 0
+            for y in (firstChanged + shift)...lastChanged {
+                if rowMatches(y - shift, y) { downMatches += 1 }
+            }
+            if downMatches > bestMatches {
+                bestMatches = downMatches
+                bestOp = ScrollRegionOp(top: firstChanged, bottom: lastChanged, delta: -shift)
+            }
+        }
+
+        // Require at least 4 matching shifted rows and >= 55% of the movable band
+        guard let op = bestOp, bestMatches >= 4 else { return nil }
+        let movableRows = bandHeight - abs(op.delta)
+        guard movableRows > 0, bestMatches * 100 >= movableRows * 55 else { return nil }
+        return op
     }
 
     /// Returns `true` if `symbol` is a non-ASCII symbol or multi-scalar sequence outside standard 1-column Box Drawing / Block / Braille ranges.

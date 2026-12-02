@@ -42,11 +42,31 @@ public struct Markdown: View, _PrimitiveView {
     private enum MarkdownBlock {
         case heading(level: Int, text: String)
         case codeBlock(language: String, lines: [String])
+        case table(headers: [String], rows: [[String]])
         case blockquote(text: String)
         case listItem(prefix: String, prefixColor: Color, text: String)
         case horizontalRule
         case paragraph(text: String)
         case blank
+    }
+
+    private static func splitTableRow(_ line: String) -> [String] {
+        var trimmed = line.trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") { trimmed.removeLast() }
+        return trimmed.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+    }
+
+    private static func isTableSeparatorLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.contains("|"), trimmed.contains("-") else { return false }
+        let cells = splitTableRow(trimmed)
+        guard !cells.isEmpty else { return false }
+        return cells.allSatisfy { cell in
+            let stripped = cell.replacingOccurrences(of: ":", with: "").replacingOccurrences(of: "-", with: "").trimmingCharacters(in: .whitespaces)
+            return stripped.isEmpty && cell.contains("-")
+        }
     }
 
     private static func parseBlocks(_ raw: String) -> [MarkdownBlock] {
@@ -144,6 +164,21 @@ public struct Markdown: View, _PrimitiveView {
                 continue
             }
 
+            // GFM Table: | Header 1 | Header 2 | followed by | --- | --- |
+            if trimmed.contains("|"), i + 1 < rawLines.count, isTableSeparatorLine(rawLines[i + 1]) {
+                let headers = splitTableRow(trimmed)
+                i += 2
+                var tableRows: [[String]] = []
+                while i < rawLines.count {
+                    let rowLine = rawLines[i].trimmingCharacters(in: .whitespaces)
+                    if rowLine.isEmpty || !rowLine.contains("|") { break }
+                    tableRows.append(splitTableRow(rowLine))
+                    i += 1
+                }
+                blocks.append(.table(headers: headers, rows: tableRows))
+                continue
+            }
+
             blocks.append(.paragraph(text: line))
             i += 1
         }
@@ -200,6 +235,56 @@ public struct Markdown: View, _PrimitiveView {
                 let bottomBorder = "╰" + String(repeating: "─", count: max(1, borderW - 2)) + "╯"
                 out.append(StyledLine([StyledSpan(bottomBorder, style: CellStyle(fg: .brightBlue, bg: baseBg))]))
 
+            case .table(let headers, let rows):
+                let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
+                guard colCount > 0 else { continue }
+                var colWidths = Array(repeating: 3, count: colCount)
+                for c in 0..<colCount {
+                    if c < headers.count {
+                        colWidths[c] = max(colWidths[c], UnicodeWidth.width(of: headers[c]))
+                    }
+                    for r in rows where c < r.count {
+                        colWidths[c] = max(colWidths[c], UnicodeWidth.width(of: r[c]))
+                    }
+                }
+                // Cap column widths proportionally if table exceeds available width
+                let borderOverhead = colCount * 3 + 1
+                let maxContentW = max(colCount * 3, safeW - borderOverhead)
+                let totalContentW = colWidths.reduce(0, +)
+                if totalContentW > maxContentW {
+                    for c in 0..<colCount {
+                        colWidths[c] = max(3, (colWidths[c] * maxContentW) / max(1, totalContentW))
+                    }
+                }
+
+                let borderStyle = CellStyle(fg: .brightBlack, bg: baseBg)
+                let topLine = "╭" + colWidths.map { String(repeating: "─", count: $0 + 2) }.joined(separator: "┬") + "╮"
+                let midLine = "├" + colWidths.map { String(repeating: "─", count: $0 + 2) }.joined(separator: "┼") + "┤"
+                let botLine = "╰" + colWidths.map { String(repeating: "─", count: $0 + 2) }.joined(separator: "┴") + "╯"
+
+                out.append(StyledLine([StyledSpan(topLine, style: borderStyle)]))
+                var headerSpans: [StyledSpan] = [StyledSpan("│", style: borderStyle)]
+                for c in 0..<colCount {
+                    let text = c < headers.count ? headers[c] : ""
+                    let fitted = " " + UnicodeWidth.fit(text, width: colWidths[c]) + " "
+                    headerSpans.append(StyledSpan(fitted, style: CellStyle(fg: .brightCyan, bg: baseBg, modifiers: [.bold])))
+                    headerSpans.append(StyledSpan("│", style: borderStyle))
+                }
+                out.append(StyledLine(headerSpans))
+                out.append(StyledLine([StyledSpan(midLine, style: borderStyle)]))
+
+                for r in rows {
+                    var rowSpans: [StyledSpan] = [StyledSpan("│", style: borderStyle)]
+                    for c in 0..<colCount {
+                        let text = c < r.count ? r[c] : ""
+                        let fitted = " " + UnicodeWidth.fit(text, width: colWidths[c]) + " "
+                        rowSpans.append(StyledSpan(fitted, style: CellStyle(fg: .white, bg: baseBg)))
+                        rowSpans.append(StyledSpan("│", style: borderStyle))
+                    }
+                    out.append(StyledLine(rowSpans))
+                }
+                out.append(StyledLine([StyledSpan(botLine, style: borderStyle)]))
+
             case .paragraph(let text):
                 out.append(StyledLine(parseInlineSpans(text, baseStyle: CellStyle(fg: .white, bg: baseBg))))
             }
@@ -224,6 +309,26 @@ public struct Markdown: View, _PrimitiveView {
         }
 
         while i < n {
+            // Markdown Link: [label](url) -> clickable OSC-8 hyperlink span
+            if chars[i] == "[" {
+                if let closeBracket = chars[(i + 1)..<n].firstIndex(of: "]"),
+                   closeBracket + 1 < n,
+                   chars[closeBracket + 1] == "(",
+                   let closeParen = chars[(closeBracket + 2)..<n].firstIndex(of: ")") {
+                    flushPlain()
+                    let label = String(chars[(i + 1)..<closeBracket])
+                    let rawURL = String(chars[(closeBracket + 2)..<closeParen])
+                    let cleanURL = Cell.sanitizeURL(rawURL)
+                    var linkStyle = baseStyle
+                    linkStyle.fg = .brightCyan
+                    linkStyle.modifiers.insert(.underlined)
+                    linkStyle.hyperlink = cleanURL
+                    spans.append(StyledSpan(label, style: linkStyle))
+                    i = closeParen + 1
+                    continue
+                }
+            }
+
             // Inline code: `...`
             if chars[i] == "`" {
                 if let endIdx = chars[(i + 1)..<n].firstIndex(of: "`") {

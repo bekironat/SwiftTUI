@@ -1625,4 +1625,107 @@ final class SwiftTUITests: XCTestCase {
         XCTAssertTrue(grip.contains("Connected to SQLite"))
         XCTAssertTrue(grip.contains("🔍"))
     }
+
+    // MARK: - 22. Active Probing (DA1/XTVERSION/OSC 10-11), DECSTBM Scroll-Region, Markdown Tables/Links, Digits, DatePicker, DiffView & TerminalView
+
+    func testProbingDECSTBMGFMMarkdownDigitsDatePickerDiffViewAndTerminalView() throws {
+        // 1. Active Terminal Probing Parsers (DA1 Sixel, XTVERSION, OSC 10/11 RGB)
+        XCTAssertTrue(TerminalCapabilities.parseDA1SupportsSixel("\u{1B}[?62;4;22c"))
+        XCTAssertFalse(TerminalCapabilities.parseDA1SupportsSixel("\u{1B}[?62;22c"))
+        XCTAssertEqual(TerminalCapabilities.parseXTVERSION("\u{1B}P>|ghostty 1.1.0\u{1B}\\"), "ghostty 1.1.0")
+        XCTAssertEqual(
+            TerminalCapabilities.parseOSCColor("\u{1B}]10;rgb:ffff/0000/8080\u{07}", oscCode: 10),
+            .rgb(255, 0, 128)
+        )
+
+        // 2. DECSTBM Hardware Scroll-Region Optimization (CSI top;bottom r + CSI n S)
+        var prevBuf = Buffer(width: 30, height: 10)
+        for y in 0..<10 {
+            prevBuf.writeString(x: 0, y: y, "Row-\(y) content line")
+        }
+        // Shift rows 1..8 UP by 1 (rows 0 and 9 stay fixed like header/footer)
+        var curBuf = prevBuf
+        for y in 1..<8 {
+            curBuf.fill(Rect(x: 0, y: y, width: 30, height: 1))
+            curBuf.writeString(x: 0, y: y, "Row-\(y + 1) content line")
+        }
+        curBuf.fill(Rect(x: 0, y: 8, width: 30, height: 1))
+        curBuf.writeString(x: 0, y: 8, "Row-NEW content line")
+
+        let scrollDiff = DiffRenderer(useSynchronizedOutput: false, useScrollRegionOptimization: true)
+            .render(previous: prevBuf, current: curBuf)
+        XCTAssertTrue(scrollDiff.contains("\u{1B}[2;9r"), "Should emit DECSTBM scroll region CSI 2;9 r")
+        XCTAssertTrue(scrollDiff.contains("\u{1B}[1S"), "Should emit CSI 1 S scroll-up")
+        XCTAssertTrue(scrollDiff.contains("\u{1B}[r"), "Should reset scroll region")
+        XCTAssertTrue(scrollDiff.contains("Row-NEW"))
+        XCTAssertFalse(scrollDiff.contains("Row-3"), "Shifted middle rows must not be re-transmitted")
+
+        // 3. Markdown GFM Tables & Clickable OSC-8 [text](url) Links
+        let md = """
+        Visit [SwiftTUI](https://swift.org) today.
+
+        | Engine | Speed |
+        | --- | --- |
+        | SwiftTUI | Fast |
+        | Ratatui | Fast |
+        """
+        let mdHarness = TestHarness(rootView: Markdown(md), width: 44, height: 10)
+        XCTAssertTrue(mdHarness.contains("SwiftTUI"))
+        XCTAssertTrue(mdHarness.contains("╭"))
+        XCTAssertTrue(mdHarness.contains("Engine"))
+        XCTAssertTrue(mdHarness.contains("Ratatui"))
+        // Verify OSC-8 hyperlink metadata attached to "SwiftTUI" link cells
+        let hasHyperlink = mdHarness.buffer.cells.contains { $0.hyperlink == "https://swift.org" }
+        XCTAssertTrue(hasHyperlink, "Markdown [text](url) must emit OSC-8 cell hyperlink metadata")
+
+        // 4. Digits big block-art dashboard numbers
+        let digitsHarness = TestHarness(rootView: Digits("99.5%"), width: 32, height: 4)
+        XCTAssertTrue(digitsHarness.contains("┏━┓"))
+
+        // 5. DatePicker month grid & keyboard day navigation
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        struct CalHost: View {
+            @State var date: Date
+            let cal: Calendar
+            var body: some View {
+                VStack {
+                    DatePicker("Release Date", selection: $date, id: "dp.test", calendar: cal)
+                    Text("DAY:\(cal.component(.day, from: date))")
+                }
+            }
+        }
+        let startDate = cal.date(from: DateComponents(year: 2026, month: 12, day: 10))!
+        let dpHarness = TestHarness(rootView: CalHost(date: startDate, cal: cal), width: 30, height: 12)
+        XCTAssertTrue(dpHarness.contains("December 2026"))
+        XCTAssertTrue(dpHarness.contains("DAY:10"))
+        dpHarness.activeFocusID = "dp.test"
+        dpHarness.sendKey(.right)
+        XCTAssertTrue(dpHarness.contains("DAY:11"))
+        dpHarness.sendKey(.down)
+        XCTAssertTrue(dpHarness.contains("DAY:18"))
+
+        // 6. DiffView unified & side-by-side LCS diffing
+        let oldCode = "let a = 1\nlet b = 2\nlet c = 3"
+        let newCode = "let a = 1\nlet b = 42\nlet c = 3\nlet d = 4"
+        let unifiedHarness = TestHarness(rootView: DiffView(old: oldCode, new: newCode, mode: .unified), width: 48, height: 8)
+        XCTAssertTrue(unifiedHarness.contains("- let b = 2"))
+        XCTAssertTrue(unifiedHarness.contains("+ let b = 42"))
+        XCTAssertTrue(unifiedHarness.contains("+ let d = 4"))
+
+        let sbsHarness = TestHarness(rootView: DiffView(old: oldCode, new: newCode, mode: .sideBySide), width: 60, height: 8)
+        XCTAssertTrue(sbsHarness.contains("let b = 2"))
+        XCTAssertTrue(sbsHarness.contains("let b = 42"))
+
+        // 7. Nested PTY / Subprocess TerminalView (live echo + feedOutput)
+        let session = TerminalSession(executablePath: "/bin/sh", arguments: ["-c", "echo '\u{1B}[32mhello from subprocess\u{1B}[0m'"])
+        session.feedOutput("\u{1B}[36mboot\u{1B}[0m ready\n")
+        let termHarness = TestHarness(rootView: TerminalView(session: session, title: "Shell", id: "term.pane"), width: 50, height: 8)
+        XCTAssertTrue(termHarness.contains("❯ Shell"))
+        XCTAssertTrue(termHarness.contains("boot ready"))
+        termHarness.activeFocusID = "term.pane"
+        termHarness.type("ls")
+        termHarness.sendKey(.enter)
+        XCTAssertTrue(termHarness.contains("$ ls"))
+    }
 }
