@@ -73,8 +73,100 @@ public enum TerminalProgressState: Equatable, Hashable, Sendable {
 public enum ViewportMode: Equatable, Hashable, Sendable {
     /// Standard full-screen alternate buffer (`CSI ? 1049 h`).
     case alternateScreen
-    /// Inline viewport of `height` rows rendered directly in the terminal's normal scrollback buffer.
+    /// Fixed-height inline viewport of `height` rows rendered directly in the terminal's normal scrollback buffer.
     case inline(height: Int)
+    /// Dynamically growing inline viewport that expands smoothly up to `maxHeight` rows as content grows.
+    case inlineAuto(maxHeight: Int)
+
+    /// Returns `true` for any inline scrollback-preserving viewport mode.
+    public var isInline: Bool {
+        switch self {
+        case .alternateScreen: return false
+        case .inline, .inlineAuto: return true
+        }
+    }
+}
+
+/// Desktop notification escape sequence protocol supported by modern terminal emulators.
+public enum TerminalNotificationProtocol: String, Equatable, Hashable, Sendable {
+    /// iTerm2 / ConEmu / Ghostty simple notification (`\e]9;<body>\a`).
+    case osc9
+    /// Kitty Desktop Notification Protocol (`\e]99;i=1:d=0:p=title;<title>\e\\\e]99;i=1:d=1:p=body;<body>\e\\`).
+    case osc99
+    /// rxvt-unicode / VTE / WezTerm / Ghostty notification (`\e]777;notify;<title>;<body>\a`).
+    case osc777
+    /// Automatically selects the best protocol for the host terminal.
+    case auto
+}
+
+/// Shell integration semantic prompt markers (`OSC 133` — FinalTerm / iTerm2 / Ghostty / WezTerm / VS Code).
+public enum ShellIntegrationMarker: Equatable, Hashable, Sendable {
+    /// Prompt start (`OSC 133;A`).
+    case promptStart
+    /// Command input start (`OSC 133;B`).
+    case commandStart
+    /// Command execution start (`OSC 133;C`).
+    case commandExecuted
+    /// Command finished with optional exit status (`OSC 133;D;<exitCode>`).
+    case commandFinished(exitCode: Int?)
+
+    public var ansiSequence: String {
+        switch self {
+        case .promptStart:
+            return "\u{1B}]133;A\u{07}"
+        case .commandStart:
+            return "\u{1B}]133;B\u{07}"
+        case .commandExecuted:
+            return "\u{1B}]133;C\u{07}"
+        case .commandFinished(let code):
+            if let code {
+                return "\u{1B}]133;D;\(code)\u{07}"
+            }
+            return "\u{1B}]133;D\u{07}"
+        }
+    }
+}
+
+/// Thread-safe queue for emitting desktop notifications (`OSC 9` / `OSC 99` / `OSC 777`) on the next rendered frame.
+public final class TerminalNotificationCenter: @unchecked Sendable {
+    public static let shared = TerminalNotificationCenter()
+
+    private let lock = NSLock()
+    private var _pendingSequence: String?
+    private var _lastNotification: (title: String, body: String)?
+
+    public init() {}
+
+    /// Most recent notification posted, useful for headless unit tests.
+    public var lastNotification: (title: String, body: String)? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastNotification
+    }
+
+    /// Queues a desktop notification to be emitted on the next frame flush.
+    public func post(
+        title: String,
+        body: String,
+        protocol proto: TerminalNotificationProtocol = .auto,
+        capabilities: TerminalCapabilities = .detect()
+    ) {
+        let resolved = (proto == .auto) ? capabilities.preferredNotificationProtocol : proto
+        let seq = TerminalCapabilities.encodeNotificationSequence(title: title, body: body, protocol: resolved)
+        lock.lock()
+        _lastNotification = (title, body)
+        _pendingSequence = seq
+        lock.unlock()
+    }
+
+    /// Atomically drains any pending notification escape sequence for `DiffRenderer`.
+    public func drainPendingSequence() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        let seq = _pendingSequence
+        _pendingSequence = nil
+        return seq
+    }
 }
 
 /// Detected terminal emulator capabilities derived from standard environment variables (`NO_COLOR`, `COLORTERM`, `TERM`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `WT_SESSION`).
@@ -86,6 +178,10 @@ public struct TerminalCapabilities: Equatable, Hashable, Sendable {
     public var supportsOSC52Clipboard: Bool
     public var supportsStyledUnderlines: Bool
     public var preferredImageProtocol: TerminalImageProtocol
+    public var supportsColorSchemeNotifications: Bool
+    public var supportsGraphemeClustering: Bool
+    public var supportsTextSizing: Bool
+    public var preferredNotificationProtocol: TerminalNotificationProtocol
 
     public init(
         colorCapability: ColorCapability = .trueColor,
@@ -94,7 +190,11 @@ public struct TerminalCapabilities: Equatable, Hashable, Sendable {
         supportsOSC8Hyperlinks: Bool = true,
         supportsOSC52Clipboard: Bool = true,
         supportsStyledUnderlines: Bool = true,
-        preferredImageProtocol: TerminalImageProtocol = .halfBlocks
+        preferredImageProtocol: TerminalImageProtocol = .halfBlocks,
+        supportsColorSchemeNotifications: Bool = false,
+        supportsGraphemeClustering: Bool = false,
+        supportsTextSizing: Bool = false,
+        preferredNotificationProtocol: TerminalNotificationProtocol = .osc777
     ) {
         self.colorCapability = colorCapability
         self.supportsSynchronizedOutput = supportsSynchronizedOutput
@@ -103,6 +203,10 @@ public struct TerminalCapabilities: Equatable, Hashable, Sendable {
         self.supportsOSC52Clipboard = supportsOSC52Clipboard
         self.supportsStyledUnderlines = supportsStyledUnderlines
         self.preferredImageProtocol = preferredImageProtocol
+        self.supportsColorSchemeNotifications = supportsColorSchemeNotifications
+        self.supportsGraphemeClustering = supportsGraphemeClustering
+        self.supportsTextSizing = supportsTextSizing
+        self.preferredNotificationProtocol = preferredNotificationProtocol
     }
 
     /// Automatically detects host terminal capabilities from environment variables.
@@ -161,6 +265,16 @@ public struct TerminalCapabilities: Equatable, Hashable, Sendable {
         // 5. Preferred graphics protocol
         let imgProto = Image.detectTerminalProtocol(environment: environment)
 
+        // 6. Modern DEC/OSC protocols (CSI ? 2031 live theme, Mode 2027 grapheme clustering, OSC 66 text sizing, notifications)
+        let isKitty = (environment["KITTY_WINDOW_ID"] != nil || term == "xterm-kitty")
+        let isGhostty = (term == "xterm-ghostty" || termProgram == "ghostty")
+        let isWezTerm = (termProgram == "WezTerm")
+        let isITerm = (termProgram == "iTerm.app")
+        let colorSchemeNotif = isKitty || isGhostty || isWezTerm || isITerm
+        let graphemeMode = isKitty || isGhostty || isWezTerm
+        let textSizing = isKitty || isGhostty
+        let notifProto: TerminalNotificationProtocol = isKitty ? .osc99 : (isITerm ? .osc9 : .osc777)
+
         return TerminalCapabilities(
             colorCapability: colorCap,
             supportsSynchronizedOutput: syncOut,
@@ -168,8 +282,42 @@ public struct TerminalCapabilities: Equatable, Hashable, Sendable {
             supportsOSC8Hyperlinks: term != "dumb",
             supportsOSC52Clipboard: term != "dumb",
             supportsStyledUnderlines: styledUnderlines,
-            preferredImageProtocol: imgProto
+            preferredImageProtocol: imgProto,
+            supportsColorSchemeNotifications: colorSchemeNotif,
+            supportsGraphemeClustering: graphemeMode,
+            supportsTextSizing: textSizing,
+            preferredNotificationProtocol: notifProto
         )
+    }
+
+    /// Encodes a sanitized desktop notification sequence (`OSC 9`, `OSC 99`, or `OSC 777`).
+    public static func encodeNotificationSequence(
+        title: String,
+        body: String,
+        protocol proto: TerminalNotificationProtocol = .osc777
+    ) -> String {
+        let safeTitle = Cell.sanitizeURL(title).replacingOccurrences(of: ";", with: ":")
+        let safeBody = Cell.sanitizeURL(body)
+        switch proto {
+        case .osc9:
+            let msg = safeTitle.isEmpty ? safeBody : "\(safeTitle): \(safeBody)"
+            return "\u{1B}]9;\(msg)\u{07}"
+        case .osc99:
+            if safeTitle.isEmpty {
+                return "\u{1B}]99;i=1:d=1;\(safeBody)\u{1B}\\"
+            }
+            return "\u{1B}]99;i=1:d=0:p=title;\(safeTitle)\u{1B}\\\u{1B}]99;i=1:d=1:p=body;\(safeBody)\u{1B}\\"
+        case .osc777, .auto:
+            return "\u{1B}]777;notify;\(safeTitle);\(safeBody)\u{07}"
+        }
+    }
+
+    /// Encodes a Kitty Text Sizing (`OSC 66`) escape sequence (`\e]66;s=<scale>;<text>\a`) for scaled headings on Kitty/Ghostty.
+    /// `scale` is clamped to `1...7`.
+    public static func encodeOSC66TextSizing(text: String, scale: Int = 2) -> String {
+        let clampedScale = max(1, min(7, scale))
+        let safeText = Cell.sanitizeURL(text)
+        return "\u{1B}]66;s=\(clampedScale);\(safeText)\u{07}"
     }
 
     /// Encodes a sanitized OSC 2 terminal window title sequence (`\e]2;<title>\a`).

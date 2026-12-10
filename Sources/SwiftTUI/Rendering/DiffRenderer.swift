@@ -7,27 +7,34 @@ public struct DiffRenderer: Sendable {
     /// Enables hardware terminal scroll-region optimization (`DECSTBM` `CSI top;bottom r` + `CSI n S`/`T`)
     /// when a contiguous block of rows scrolls vertically, dramatically reducing SSH bandwidth.
     public var useScrollRegionOptimization: Bool
+    /// When `true`, renders relative to the inline viewport origin without `CSI 2J` or absolute row positioning,
+    /// preserving terminal scrollback above the viewport.
+    public var inlineMode: Bool
 
     public init(
         useSynchronizedOutput: Bool = true,
         colorCapability: ColorCapability = .trueColor,
-        useScrollRegionOptimization: Bool = true
+        useScrollRegionOptimization: Bool = true,
+        inlineMode: Bool = false
     ) {
         self.useSynchronizedOutput = useSynchronizedOutput
         self.colorCapability = colorCapability
         self.useScrollRegionOptimization = useScrollRegionOptimization
+        self.inlineMode = inlineMode
     }
 
     /// Generates the ANSI escape sequence string required to update the terminal screen.
     public func render(previous: Buffer?, current: Buffer) -> String {
         let sizeChanged = previous == nil || previous?.width != current.width || previous?.height != current.height
         let pendingOSC52 = TerminalClipboard.shared.drainPendingOSC52Sequence()
+        let pendingNotification = TerminalNotificationCenter.shared.drainPendingSequence()
 
         // Fast no-op exit: emit 0 bytes when nothing changed between frames (prevents unnecessary I/O and flicker)
         if !sizeChanged,
            let prev = previous,
            pendingOSC52 == nil,
-           current.graphicsPlacements.isEmpty,
+           pendingNotification == nil,
+           current.graphicsPlacements == prev.graphicsPlacements,
            current.windowTitle == prev.windowTitle,
            current.terminalProgress == prev.terminalProgress,
            current.cursorPosition == prev.cursorPosition,
@@ -47,12 +54,45 @@ public struct DiffRenderer: Sendable {
         // Hide cursor while drawing cells to avoid flicker
         out.append("\u{1B}[?25l")
 
-        if sizeChanged {
+        var trackedX: Int = -1
+        var trackedY: Int = -1
+
+        if inlineMode {
+            // Return to inline origin (0, 0) from wherever the previous frame left the cursor
+            let prevRow = previous?.cursorPosition?.y ?? 0
+            if prevRow > 0 {
+                out.append("\u{1B}[\(prevRow)A")
+            }
+            out.append("\r")
+            trackedX = 0
+            trackedY = 0
+            if sizeChanged {
+                out.append("\u{1B}[0m\u{1B}[J")
+            }
+        } else if sizeChanged {
             out.append("\u{1B}[0m\u{1B}[2J")
         }
 
-        var trackedX: Int = -1
-        var trackedY: Int = -1
+        func appendCursorMove(toX x: Int, y: Int) {
+            if inlineMode {
+                let dy = y - trackedY
+                if dy > 0 {
+                    out.append("\u{1B}[\(dy)B")
+                } else if dy < 0 {
+                    out.append("\u{1B}[\(-dy)A")
+                }
+                if x == 0 {
+                    out.append("\r")
+                } else {
+                    out.append("\u{1B}[\(x + 1)G")
+                }
+            } else {
+                out.append("\u{1B}[\(y + 1);\(x + 1)H")
+            }
+            trackedX = x
+            trackedY = y
+        }
+
         var activeStyle: CellStyle? = nil
         var activeHyperlink: String? = nil
 
@@ -61,8 +101,8 @@ public struct DiffRenderer: Sendable {
         let curCells = current.cells
         var prevCells = previous?.cells
 
-        // Hardware DECSTBM scroll-region optimization: detect full-width vertical row shifts
-        if useScrollRegionOptimization, !sizeChanged, var shiftedPrev = prevCells, h >= 6, w > 0 {
+        // Hardware DECSTBM scroll-region optimization: detect full-width vertical row shifts (alternate screen only)
+        if !inlineMode, useScrollRegionOptimization, !sizeChanged, var shiftedPrev = prevCells, h >= 6, w > 0 {
             if let scrollOp = Self.detectVerticalScrollRegion(previous: shiftedPrev, current: curCells, width: w, height: h) {
                 // Reset SGR before scrolling so blanked rows inherit default attributes
                 out.append("\u{1B}[0m")
@@ -119,7 +159,7 @@ public struct DiffRenderer: Sendable {
 
                 // Move cursor if not already at (x, y)
                 if trackedX != x || trackedY != y {
-                    out.append("\u{1B}[\(y + 1);\(x + 1)H")
+                    appendCursorMove(toX: x, y: y)
                 }
 
                 // Update OSC-8 hyperlink state if changed
@@ -151,10 +191,12 @@ public struct DiffRenderer: Sendable {
 
                 let isWide = (x + 1 < w && curCells[idx + 1].isContinuation)
                 if isWide || Self.requiresCursorReanchor(cell.symbol) {
-                    // Force an explicit CSI H cursor position after any wide emoji, symbol, or multi-scalar grapheme
+                    // Force an explicit cursor reposition after any wide emoji, symbol, or multi-scalar grapheme
                     // so terminal-specific glyph width differences can never shift subsequent text or borders on the same row.
                     trackedX = -1
-                    trackedY = -1
+                    if !inlineMode {
+                        trackedY = -1
+                    }
                 } else {
                     trackedX = x + 1
                     trackedY = y
@@ -172,12 +214,40 @@ public struct DiffRenderer: Sendable {
             out.append("\u{1B}[0m")
         }
 
-        // Emit any native terminal graphics placements (Kitty / iTerm2 / Sixel)
+        // Emit native terminal graphics placements with Kitty ID caching and deletion of unmounted images
+        let prevPlacements = previous?.graphicsPlacements ?? []
+        let currentKittyIDs = Set(current.graphicsPlacements.compactMap(\.kittyImageID))
+        let prevKittyIDs = Set(prevPlacements.compactMap(\.kittyImageID))
+
+        // Delete Kitty images that were visible in the previous frame but are no longer present
+        for removedID in prevKittyIDs.subtracting(currentKittyIDs) {
+            let wasTmux = prevPlacements.first(where: { $0.kittyImageID == removedID })?.isTmux ?? false
+            out.append(PixelBitmap.encodeKittyDeleteSequence(imageID: removedID, isTmux: wasTmux))
+        }
+
+        let prevPlacementSet = Set(prevPlacements)
         for placement in current.graphicsPlacements {
+            if !sizeChanged && prevPlacementSet.contains(placement) {
+                continue // Identical placement already on screen; skip redundant transmission
+            }
             if placement.origin.x >= 0, placement.origin.x < current.width,
                placement.origin.y >= 0, placement.origin.y < current.height {
-                out.append("\u{1B}[\(placement.origin.y + 1);\(placement.origin.x + 1)H")
-                out.append(placement.sequence)
+                appendCursorMove(toX: placement.origin.x, y: placement.origin.y)
+                if !sizeChanged,
+                   let id = placement.kittyImageID,
+                   prevKittyIDs.contains(id),
+                   let placeSeq = placement.kittyPlaceSequence {
+                    // Reuse already-transmitted Kitty image ID with lightweight placement command
+                    out.append(placeSeq)
+                } else {
+                    out.append(placement.sequence)
+                }
+                if !inlineMode {
+                    trackedX = -1
+                    trackedY = -1
+                } else {
+                    trackedX = -1
+                }
             }
         }
 
@@ -191,9 +261,14 @@ public struct DiffRenderer: Sendable {
             out.append(progress.ansiSequence)
         }
 
-        // Emit any queued OSC-52 clipboard write sequence
+        // Emit any queued OSC-52 clipboard write/read sequence
         if let osc52 = pendingOSC52 {
             out.append(osc52)
+        }
+
+        // Emit any queued desktop notification (OSC 9 / OSC 99 / OSC 777)
+        if let notif = pendingNotification {
+            out.append(notif)
         }
 
         // Position and show hardware cursor if an active input requested one
@@ -203,8 +278,11 @@ public struct DiffRenderer: Sendable {
             if let shape = current.cursorShape, shape != previous?.cursorShape {
                 out.append(shape.ansiSequence)
             }
-            out.append("\u{1B}[\(cursor.y + 1);\(cursor.x + 1)H")
+            appendCursorMove(toX: cursor.x, y: cursor.y)
             out.append("\u{1B}[?25h")
+        } else if inlineMode {
+            // Always return cursor to inline origin (0, 0) when hidden so the next frame has a known anchor
+            appendCursorMove(toX: 0, y: 0)
         }
 
         if useSynchronizedOutput {

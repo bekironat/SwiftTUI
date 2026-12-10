@@ -20,7 +20,9 @@ public final class TerminalClipboard: @unchecked Sendable {
 
     private let lock = NSLock()
     private var _lastCopiedText: String? = nil
+    private var _lastReadText: String? = nil
     private var _pendingOSC52Sequence: String? = nil
+    private var _pendingReadCallbacks: [@Sendable (String) -> Void] = []
 
     public init() {}
 
@@ -29,6 +31,53 @@ public final class TerminalClipboard: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return _lastCopiedText
+    }
+
+    /// Most recent string received via an OSC-52 clipboard read response.
+    public var lastReadText: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _lastReadText
+    }
+
+    /// Requests the host terminal's clipboard contents via OSC-52 read (`\e]52;c;?\a`).
+    /// When the terminal replies, `onResult` is invoked with the decoded UTF-8 string.
+    public func requestRead(
+        target: ClipboardTarget = .clipboard,
+        isTmux: Bool = ProcessInfo.processInfo.environment["TMUX"] != nil,
+        onResult: (@Sendable (String) -> Void)? = nil
+    ) {
+        let seq = Self.encodeOSC52ReadSequence(target: target, isTmux: isTmux)
+        lock.lock()
+        _pendingOSC52Sequence = seq
+        if let onResult {
+            _pendingReadCallbacks.append(onResult)
+        }
+        lock.unlock()
+    }
+
+    /// Delivers a decoded OSC-52 clipboard read response from `ANSIInputParser`.
+    public func receiveReadResponse(_ text: String) {
+        lock.lock()
+        _lastReadText = text
+        let callbacks = _pendingReadCallbacks
+        _pendingReadCallbacks.removeAll(keepingCapacity: false)
+        lock.unlock()
+        for cb in callbacks {
+            cb(text)
+        }
+    }
+
+    /// Encodes an OSC-52 clipboard read query (`\e]52;c;?\a`), with optional `tmux` DCS passthrough wrapping.
+    public static func encodeOSC52ReadSequence(
+        target: ClipboardTarget = .clipboard,
+        isTmux: Bool = false
+    ) -> String {
+        let osc = "\u{1B}]52;\(target.rawValue);?\u{07}"
+        if isTmux {
+            return "\u{1B}Ptmux;\u{1B}\(osc)\u{1B}\\"
+        }
+        return osc
     }
 
     /// Copies `text` to the terminal clipboard by queueing an OSC-52 sequence for the next frame flush.

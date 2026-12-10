@@ -165,5 +165,7 @@ public enum TerminalEvent: Equatable, Hashable, Sendable {
     case resize(width: Int, height: Int)
     case focusGained
     case focusLost
+    case clipboardData(String)
+    case colorSchemeChanged(ColorScheme)
     case tick
 }

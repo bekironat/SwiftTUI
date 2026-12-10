@@ -297,18 +297,92 @@ public struct DiffView: View, _PrimitiveView {
     public let oldText: String
     public let newText: String
     public let mode: DiffViewMode
+    public let language: SyntaxLanguage?
     public let focusID: AnyHashable?
 
     public init(
         old oldText: String,
         new newText: String,
         mode: DiffViewMode = .unified,
+        language: SyntaxLanguage? = nil,
         id: AnyHashable? = nil
     ) {
         self.oldText = oldText
         self.newText = newText
         self.mode = mode
+        self.language = language
         self.focusID = id
+    }
+
+    /// Computes word-level intra-line diff highlight spans for a paired `(removed, added)` line.
+    public static func computeIntraLineSpans(
+        old: String,
+        new: String,
+        baseRemoved: CellStyle,
+        emphRemoved: CellStyle,
+        baseAdded: CellStyle,
+        emphAdded: CellStyle
+    ) -> (oldSpans: [StyledSpan], newSpans: [StyledSpan]) {
+        func tokenize(_ s: String) -> [String] {
+            var tokens: [String] = []
+            var cur = ""
+            var curIsWord: Bool? = nil
+            for ch in s {
+                let isW = ch.isLetter || ch.isNumber || ch == "_"
+                if let prev = curIsWord, prev != isW {
+                    tokens.append(cur)
+                    cur = String(ch)
+                    curIsWord = isW
+                } else {
+                    cur.append(ch)
+                    curIsWord = isW
+                }
+            }
+            if !cur.isEmpty { tokens.append(cur) }
+            return tokens
+        }
+
+        let a = tokenize(old)
+        let b = tokenize(new)
+        let m = a.count, n = b.count
+        if m == 0 || n == 0 || m * n > 10_000 {
+            return ([StyledSpan(old, style: emphRemoved)], [StyledSpan(new, style: emphAdded)])
+        }
+
+        var dp = Array(repeating: Array(repeating: 0, count: n + 1), count: m + 1)
+        for i in stride(from: m - 1, through: 0, by: -1) {
+            for j in stride(from: n - 1, through: 0, by: -1) {
+                dp[i][j] = (a[i] == b[j]) ? (dp[i + 1][j + 1] + 1) : max(dp[i + 1][j], dp[i][j + 1])
+            }
+        }
+
+        var oldSpans: [StyledSpan] = []
+        var newSpans: [StyledSpan] = []
+        func push(_ text: String, style: CellStyle, into arr: inout [StyledSpan]) {
+            if let last = arr.last, last.style == style {
+                arr[arr.count - 1].text.append(text)
+            } else {
+                arr.append(StyledSpan(text, style: style))
+            }
+        }
+
+        var i = 0, j = 0
+        while i < m && j < n {
+            if a[i] == b[j] {
+                push(a[i], style: baseRemoved, into: &oldSpans)
+                push(b[j], style: baseAdded, into: &newSpans)
+                i += 1; j += 1
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                push(a[i], style: emphRemoved, into: &oldSpans)
+                i += 1
+            } else {
+                push(b[j], style: emphAdded, into: &newSpans)
+                j += 1
+            }
+        }
+        while i < m { push(a[i], style: emphRemoved, into: &oldSpans); i += 1 }
+        while j < n { push(b[j], style: emphAdded, into: &newSpans); j += 1 }
+        return (oldSpans, newSpans)
     }
 
     /// Computes a line-level Longest Common Subsequence (LCS) diff between `old` and `new`.
@@ -433,7 +507,10 @@ public struct DiffView: View, _PrimitiveView {
                     let needsScroll = totalRows > visibleH && rect.width > 2
                     let contentW = needsScroll ? (rect.width - 1) : rect.width
                     let addedBg = Color.rgb(22, 54, 34)
+                    let addedEmphBg = Color.rgb(38, 96, 56)
                     let removedBg = Color.rgb(64, 24, 30)
+                    let removedEmphBg = Color.rgb(112, 38, 46)
+                    let syntaxLang = language
 
                     for visRow in 0..<visibleH {
                         let idx = state.scrollOffset + visRow
@@ -455,13 +532,34 @@ public struct DiffView: View, _PrimitiveView {
                             if bg != .default {
                                 buffer.fill(rowRect, symbol: " ", style: CellStyle(fg: fg, bg: bg))
                             }
-                            let formatted = "\(oldStr) \(newStr) \(prefix) \(line.text)"
-                            buffer.writeString(x: rect.minX, y: rowY, formatted, style: CellStyle(fg: fg, bg: bg), maxWidth: contentW)
+                            let gutter = "\(oldStr) \(newStr) \(prefix) "
+                            var spans: [StyledSpan] = [StyledSpan(gutter, style: CellStyle(fg: fg, bg: bg))]
+                            if let syntaxLang, syntaxLang != .plain {
+                                spans.append(contentsOf: SyntaxHighlighter.highlight(line: line.text, language: syntaxLang, theme: theme, background: bg))
+                            } else {
+                                spans.append(StyledSpan(line.text, style: CellStyle(fg: fg, bg: bg)))
+                            }
+                            buffer.writeSpans(x: rect.minX, y: rowY, spans, baseStyle: CellStyle(fg: fg, bg: bg), maxWidth: contentW)
                         } else {
                             let pair = sideRows[idx]
                             let halfW = max(4, (contentW - 1) / 2)
                             let rightX = rect.minX + halfW + 1
                             let rightW = max(1, contentW - halfW - 1)
+
+                            // Compute intra-line word diff spans when both sides are modified
+                            let intraSpans: (oldSpans: [StyledSpan], newSpans: [StyledSpan])? = {
+                                if let l = pair.left, let r = pair.right, l.kind == .removed, r.kind == .added {
+                                    return Self.computeIntraLineSpans(
+                                        old: l.text,
+                                        new: r.text,
+                                        baseRemoved: CellStyle(fg: theme.error, bg: removedBg),
+                                        emphRemoved: CellStyle(fg: .brightWhite, bg: removedEmphBg, modifiers: [.bold]),
+                                        baseAdded: CellStyle(fg: theme.success, bg: addedBg),
+                                        emphAdded: CellStyle(fg: .brightWhite, bg: addedEmphBg, modifiers: [.bold])
+                                    )
+                                }
+                                return nil
+                            }()
 
                             if let l = pair.left {
                                 let bg: Color = (l.kind == .removed) ? removedBg : context.environment.backgroundColor
@@ -471,7 +569,15 @@ public struct DiffView: View, _PrimitiveView {
                                 if bg != .default {
                                     buffer.fill(Rect(x: rect.minX, y: rowY, width: halfW, height: 1), symbol: " ", style: CellStyle(fg: fg, bg: bg))
                                 }
-                                buffer.writeString(x: rect.minX, y: rowY, "\(num) \(prefix) \(l.text)", style: CellStyle(fg: fg, bg: bg), maxWidth: halfW)
+                                var spans: [StyledSpan] = [StyledSpan("\(num) \(prefix) ", style: CellStyle(fg: fg, bg: bg))]
+                                if let intra = intraSpans {
+                                    spans.append(contentsOf: intra.oldSpans)
+                                } else if let syntaxLang, syntaxLang != .plain {
+                                    spans.append(contentsOf: SyntaxHighlighter.highlight(line: l.text, language: syntaxLang, theme: theme, background: bg))
+                                } else {
+                                    spans.append(StyledSpan(l.text, style: CellStyle(fg: fg, bg: bg)))
+                                }
+                                buffer.writeSpans(x: rect.minX, y: rowY, spans, baseStyle: CellStyle(fg: fg, bg: bg), maxWidth: halfW)
                             }
 
                             buffer.setCell(x: rect.minX + halfW, y: rowY, symbol: "│", style: CellStyle(fg: theme.border))
@@ -484,7 +590,15 @@ public struct DiffView: View, _PrimitiveView {
                                 if bg != .default {
                                     buffer.fill(Rect(x: rightX, y: rowY, width: rightW, height: 1), symbol: " ", style: CellStyle(fg: fg, bg: bg))
                                 }
-                                buffer.writeString(x: rightX, y: rowY, "\(num) \(prefix) \(r.text)", style: CellStyle(fg: fg, bg: bg), maxWidth: rightW)
+                                var spans: [StyledSpan] = [StyledSpan("\(num) \(prefix) ", style: CellStyle(fg: fg, bg: bg))]
+                                if let intra = intraSpans {
+                                    spans.append(contentsOf: intra.newSpans)
+                                } else if let syntaxLang, syntaxLang != .plain {
+                                    spans.append(contentsOf: SyntaxHighlighter.highlight(line: r.text, language: syntaxLang, theme: theme, background: bg))
+                                } else {
+                                    spans.append(StyledSpan(r.text, style: CellStyle(fg: fg, bg: bg)))
+                                }
+                                buffer.writeSpans(x: rightX, y: rowY, spans, baseStyle: CellStyle(fg: fg, bg: bg), maxWidth: rightW)
                             }
                         }
                     }

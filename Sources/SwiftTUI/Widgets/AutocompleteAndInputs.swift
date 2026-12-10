@@ -873,6 +873,7 @@ internal struct TextEditorWidgetState {
     var undoStack: [TextEditorUndoEntry] = []
     var redoStack: [TextEditorUndoEntry] = []
     var popup = AutocompletePopupState()
+    var vim = VimModalController(mode: .normal)
 
     mutating func pushUndo(text: String, line: Int, col: Int) {
         if undoStack.last?.text == text { return }
@@ -929,6 +930,7 @@ public struct TextEditor: View, _PrimitiveView {
         let highlighter = syntaxHighlighter
         let provider = completionProvider
         let executeAction = onExecuteShortcut
+        let editorInputMode = context.environment.editorInputMode
 
         return [
             RenderNode(
@@ -1232,6 +1234,27 @@ public struct TextEditor: View, _PrimitiveView {
                         var editLines = binding.wrappedValue.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
                         if editLines.isEmpty { editLines = [""] }
                         state.cursorLine = max(0, min(editLines.count - 1, state.cursorLine))
+
+                        // Optional Vim modal editing mode (.editorInputMode(.vim))
+                        if editorInputMode == .vim {
+                            let beforeText = binding.wrappedValue
+                            let beforeLine = state.cursorLine
+                            let beforeCol = state.cursorCol
+                            var vimLine = state.cursorLine
+                            var vimCol = state.cursorCol
+                            if state.vim.handle(key, lines: &editLines, cursorLine: &vimLine, cursorCol: &vimCol) {
+                                state.cursorLine = vimLine
+                                state.cursorCol = vimCol
+                                let afterText = editLines.joined(separator: "\n")
+                                if afterText != beforeText {
+                                    state.pushUndo(text: beforeText, line: beforeLine, col: beforeCol)
+                                    binding.wrappedValue = afterText
+                                }
+                                store.setWidgetState(state, forPath: editorPath, markDirty: true)
+                                return true
+                            }
+                        }
+
                         var lineChars = Array(editLines[state.cursorLine])
                         state.cursorCol = max(0, min(lineChars.count, state.cursorCol))
 

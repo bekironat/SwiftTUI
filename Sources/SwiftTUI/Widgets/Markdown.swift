@@ -206,33 +206,54 @@ public struct Markdown: View, _PrimitiveView {
                 out.append(StyledLine([StyledSpan(prefix + text, style: hStyle)]))
 
             case .blockquote(let text):
-                let spans = [StyledSpan(" ┃ ", style: CellStyle(fg: .brightMagenta, bg: baseBg, modifiers: [.bold]))]
-                    + parseInlineSpans(text, baseStyle: CellStyle(fg: .brightWhite, bg: baseBg, modifiers: [.italic]))
-                out.append(StyledLine(spans))
+                let prefixSpan = StyledSpan(" ┃ ", style: CellStyle(fg: .brightMagenta, bg: baseBg, modifiers: [.bold]))
+                let bodySpans = parseInlineSpans(text, baseStyle: CellStyle(fg: .brightWhite, bg: baseBg, modifiers: [.italic]))
+                out.append(contentsOf: wrapSpans(bodySpans, maxWidth: safeW, firstLinePrefix: [prefixSpan], continuationPrefix: [prefixSpan]))
 
             case .listItem(let prefix, let prefixColor, let text):
-                let spans = [StyledSpan(prefix, style: CellStyle(fg: prefixColor, bg: baseBg, modifiers: [.bold]))]
-                    + parseInlineSpans(text, baseStyle: CellStyle(fg: .white, bg: baseBg))
-                out.append(StyledLine(spans))
+                let prefixSpan = StyledSpan(prefix, style: CellStyle(fg: prefixColor, bg: baseBg, modifiers: [.bold]))
+                let indentWidth = UnicodeWidth.width(of: prefix)
+                let contSpan = StyledSpan(String(repeating: " ", count: indentWidth), style: CellStyle(fg: .white, bg: baseBg))
+                let bodySpans = parseInlineSpans(text, baseStyle: CellStyle(fg: .white, bg: baseBg))
+                out.append(contentsOf: wrapSpans(bodySpans, maxWidth: safeW, firstLinePrefix: [prefixSpan], continuationPrefix: [contSpan]))
 
             case .codeBlock(let lang, let codeLines):
                 let codeBg = Color.rgb(26, 30, 46)
+                let syntaxLang = SyntaxLanguage(alias: lang)
                 let borderW = min(safeW, max(24, (codeLines.map { UnicodeWidth.width(of: $0) }.max() ?? 16) + 6))
+                let innerW = max(1, borderW - 2)
                 let titleStr = lang.isEmpty ? " code " : " \(lang) "
                 let topDashCount = max(1, borderW - 3 - UnicodeWidth.width(of: titleStr))
                 let topBorder = "╭─" + titleStr + String(repeating: "─", count: topDashCount) + "╮"
                 out.append(StyledLine([StyledSpan(topBorder, style: CellStyle(fg: .brightBlue, bg: baseBg, modifiers: [.bold]))]))
 
                 for cLine in codeLines {
-                    let fitted = UnicodeWidth.fit(" " + cLine, width: max(1, borderW - 2))
-                    out.append(StyledLine([
-                        StyledSpan("│", style: CellStyle(fg: .brightBlue, bg: baseBg)),
-                        StyledSpan(fitted, style: CellStyle(fg: .brightGreen, bg: codeBg)),
-                        StyledSpan("│", style: CellStyle(fg: .brightBlue, bg: baseBg))
-                    ]))
+                    let highlighted = SyntaxHighlighter.highlight(line: " " + cLine, language: syntaxLang, theme: .dark, background: codeBg)
+                    // Fit/pad highlighted spans to exact innerW
+                    var rowSpans: [StyledSpan] = [StyledSpan("│", style: CellStyle(fg: .brightBlue, bg: baseBg))]
+                    var usedW = 0
+                    for sp in highlighted {
+                        if usedW >= innerW { break }
+                        let avail = innerW - usedW
+                        let spW = sp.displayWidth
+                        if spW <= avail {
+                            rowSpans.append(sp)
+                            usedW += spW
+                        } else {
+                            let clipped = UnicodeWidth.truncate(sp.text, maxWidth: avail)
+                            rowSpans.append(StyledSpan(clipped, style: sp.style))
+                            usedW += UnicodeWidth.width(of: clipped)
+                            break
+                        }
+                    }
+                    if usedW < innerW {
+                        rowSpans.append(StyledSpan(String(repeating: " ", count: innerW - usedW), style: CellStyle(fg: .white, bg: codeBg)))
+                    }
+                    rowSpans.append(StyledSpan("│", style: CellStyle(fg: .brightBlue, bg: baseBg)))
+                    out.append(StyledLine(rowSpans))
                 }
 
-                let bottomBorder = "╰" + String(repeating: "─", count: max(1, borderW - 2)) + "╯"
+                let bottomBorder = "╰" + String(repeating: "─", count: innerW) + "╯"
                 out.append(StyledLine([StyledSpan(bottomBorder, style: CellStyle(fg: .brightBlue, bg: baseBg))]))
 
             case .table(let headers, let rows):
@@ -286,11 +307,105 @@ public struct Markdown: View, _PrimitiveView {
                 out.append(StyledLine([StyledSpan(botLine, style: borderStyle)]))
 
             case .paragraph(let text):
-                out.append(StyledLine(parseInlineSpans(text, baseStyle: CellStyle(fg: .white, bg: baseBg))))
+                let bodySpans = parseInlineSpans(text, baseStyle: CellStyle(fg: .white, bg: baseBg))
+                out.append(contentsOf: wrapSpans(bodySpans, maxWidth: safeW))
             }
         }
 
         return out
+    }
+
+    /// Word-wraps an array of styled spans to `maxWidth` display columns while preserving inline styles.
+    public static func wrapSpans(
+        _ spans: [StyledSpan],
+        maxWidth: Int,
+        firstLinePrefix: [StyledSpan] = [],
+        continuationPrefix: [StyledSpan] = []
+    ) -> [StyledLine] {
+        let limit = max(4, maxWidth)
+        let firstPrefixW = firstLinePrefix.reduce(0) { $0 + $1.displayWidth }
+        let contPrefixW = continuationPrefix.reduce(0) { $0 + $1.displayWidth }
+
+        // Tokenize spans into word/whitespace atoms so styles stay intact across wraps
+        var tokens: [(text: String, style: CellStyle, isSpace: Bool)] = []
+        for span in spans {
+            var current = ""
+            var currentIsSpace: Bool? = nil
+            for ch in span.text {
+                let isSp = (ch == " " || ch == "\t")
+                if let prev = currentIsSpace, prev != isSp {
+                    tokens.append((current, span.style, prev))
+                    current = String(ch)
+                    currentIsSpace = isSp
+                } else {
+                    current.append(ch)
+                    currentIsSpace = isSp
+                }
+            }
+            if !current.isEmpty, let isSp = currentIsSpace {
+                tokens.append((current, span.style, isSp))
+            }
+        }
+
+        var lines: [StyledLine] = []
+        var curSpans: [StyledSpan] = firstLinePrefix
+        var curWidth = firstPrefixW
+        var isFirstLine = true
+
+        func startNextLine() {
+            lines.append(StyledLine(curSpans))
+            isFirstLine = false
+            curSpans = continuationPrefix
+            curWidth = contPrefixW
+        }
+
+        func appendSpan(_ text: String, style: CellStyle) {
+            if let last = curSpans.last, last.style == style {
+                curSpans[curSpans.count - 1].text.append(text)
+            } else {
+                curSpans.append(StyledSpan(text, style: style))
+            }
+        }
+
+        for token in tokens {
+            let tokW = UnicodeWidth.width(of: token.text)
+            let prefixW = isFirstLine ? firstPrefixW : contPrefixW
+            if curWidth + tokW <= limit {
+                appendSpan(token.text, style: token.style)
+                curWidth += tokW
+            } else if token.isSpace {
+                // Drop trailing whitespace at line wrap boundary
+                if curWidth > prefixW {
+                    startNextLine()
+                }
+            } else {
+                // Word doesn't fit on current line
+                if curWidth > prefixW {
+                    startNextLine()
+                }
+                let avail = max(1, limit - curWidth)
+                if tokW <= avail {
+                    appendSpan(token.text, style: token.style)
+                    curWidth += tokW
+                } else {
+                    // Hard-wrap an overlong single word/URL character by character
+                    for ch in token.text {
+                        let chStr = String(ch)
+                        let chW = UnicodeWidth.width(of: chStr)
+                        if curWidth + chW > limit && curWidth > (isFirstLine ? firstPrefixW : contPrefixW) {
+                            startNextLine()
+                        }
+                        appendSpan(chStr, style: token.style)
+                        curWidth += chW
+                    }
+                }
+            }
+        }
+
+        if !curSpans.isEmpty || lines.isEmpty {
+            lines.append(StyledLine(curSpans))
+        }
+        return lines
     }
 
     /// Parses inline Markdown spans (`**bold**`, `*italic*`, and `` `inline code` ``).

@@ -535,12 +535,13 @@ public struct ScrollView<Content: View>: View, _PrimitiveView {
 
                     let contentProposal = ProposedViewSize(
                         width: axes.contains(.horizontal) ? nil : (showsIndicators ? max(1, rect.width - 1) : rect.width),
-                        height: axes.contains(.vertical) ? nil : rect.height
+                        height: axes.contains(.vertical) ? nil : (showsIndicators ? max(1, rect.height - 1) : rect.height)
                     )
                     let contentSize = contentNode.sizeThatFits(contentProposal)
                     let needsVScrollbar = showsIndicators && axes.contains(.vertical) && contentSize.height > rect.height
+                    let needsHScrollbar = showsIndicators && axes.contains(.horizontal) && contentSize.width > (needsVScrollbar ? max(1, rect.width - 1) : rect.width)
                     let viewportWidth = needsVScrollbar ? max(1, rect.width - 1) : rect.width
-                    let viewportHeight = rect.height
+                    let viewportHeight = needsHScrollbar ? max(1, rect.height - 1) : rect.height
 
                     let maxOffsetX = max(0, contentSize.width - viewportWidth)
                     let maxOffsetY = max(0, contentSize.height - viewportHeight)
@@ -568,7 +569,7 @@ public struct ScrollView<Content: View>: View, _PrimitiveView {
                         buffer.drawVerticalScrollbar(
                             x: rect.maxX - 1,
                             y: rect.minY,
-                            height: rect.height,
+                            height: viewportHeight,
                             contentLength: contentSize.height,
                             viewportLength: viewportHeight,
                             offset: offset.y,
@@ -578,18 +579,58 @@ public struct ScrollView<Content: View>: View, _PrimitiveView {
                         )
                     }
 
-                    // Register mouse wheel scrolling
+                    // Draw horizontal scrollbar if needed
+                    if needsHScrollbar {
+                        let theme = context.environment.theme
+                        buffer.drawHorizontalScrollbar(
+                            x: rect.minX,
+                            y: rect.maxY - 1,
+                            width: viewportWidth,
+                            contentLength: contentSize.width,
+                            viewportLength: viewportWidth,
+                            offset: offset.x,
+                            style: .line,
+                            thumbStyle: CellStyle(fg: theme.accent),
+                            trackStyle: CellStyle(fg: theme.muted)
+                        )
+                    }
+
+                    // Register mouse wheel scrolling (vertical + horizontal + Shift-scroll)
                     interactions.registerMouseTarget(rect: rect, zIndex: 1) { mouse in
                         switch mouse.kind {
                         case .scrollUp:
-                            if offset.y > 0 {
+                            if mouse.modifiers.contains(.shift) && axes.contains(.horizontal) {
+                                if offset.x > 0 {
+                                    offset.x = max(0, offset.x - 4)
+                                    store.setWidgetState(offset, forPath: scrollPath, markDirty: true)
+                                    return true
+                                }
+                            } else if axes.contains(.vertical) && offset.y > 0 {
                                 offset.y = max(0, offset.y - 2)
                                 store.setWidgetState(offset, forPath: scrollPath, markDirty: true)
                                 return true
                             }
                         case .scrollDown:
-                            if offset.y < maxOffsetY {
+                            if mouse.modifiers.contains(.shift) && axes.contains(.horizontal) {
+                                if offset.x < maxOffsetX {
+                                    offset.x = min(maxOffsetX, offset.x + 4)
+                                    store.setWidgetState(offset, forPath: scrollPath, markDirty: true)
+                                    return true
+                                }
+                            } else if axes.contains(.vertical) && offset.y < maxOffsetY {
                                 offset.y = min(maxOffsetY, offset.y + 2)
+                                store.setWidgetState(offset, forPath: scrollPath, markDirty: true)
+                                return true
+                            }
+                        case .scrollLeft:
+                            if axes.contains(.horizontal) && offset.x > 0 {
+                                offset.x = max(0, offset.x - 4)
+                                store.setWidgetState(offset, forPath: scrollPath, markDirty: true)
+                                return true
+                            }
+                        case .scrollRight:
+                            if axes.contains(.horizontal) && offset.x < maxOffsetX {
+                                offset.x = min(maxOffsetX, offset.x + 4)
                                 store.setWidgetState(offset, forPath: scrollPath, markDirty: true)
                                 return true
                             }

@@ -13,6 +13,7 @@ public enum GalleryCategory: String, CaseIterable, Identifiable, Sendable {
     case modals = "Modals & Overlays"
     case navigation = "Navigation & Animations"
     case swiftUIAndOps = "SwiftUI & Ops"
+    case aiAndModern = "AI & Modern TUI"
 
     public var id: String { rawValue }
 
@@ -26,6 +27,7 @@ public enum GalleryCategory: String, CaseIterable, Identifiable, Sendable {
         case .modals:        return "🪟"
         case .navigation:    return "🧭"
         case .swiftUIAndOps: return "⚡"
+        case .aiAndModern:   return "🤖"
         }
     }
 }
@@ -114,6 +116,11 @@ public final class GalleryViewModel {
         "\u{1B}[36m14:01:06\u{1B}[0m \u{1B}[32mINFO\u{1B}[0m  Recovered cleanly — auto-tail following live stream",
         "\u{1B}[36m14:01:07\u{1B}[0m \u{1B}[35mDEBUG\u{1B}[0m DiffRenderer frame delta: 0 bytes (no-op skip)"
     ]
+
+    // AI & Modern TUI state
+    public var agentPrompt: String = ""
+    public var agentApprovalStatus: String = "Awaiting decision"
+    public var showDebugInspector: Bool = false
 
     public init() {}
 
@@ -310,6 +317,8 @@ public struct GalleryMainView: View {
                     navigationPreview
                 case .swiftUIAndOps:
                     swiftUIAndOpsPreview
+                case .aiAndModern:
+                    aiAndModernPreview
                 }
             }
         }
@@ -1171,6 +1180,54 @@ public struct GalleryMainView: View {
             }
         }
         .padding(1)
+    }
+
+    @ViewBuilder
+    private var aiAndModernPreview: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text("AI Agent Primitives, FlowLayout, Chords & Inspector")
+                .bold()
+                .foregroundStyle(.brightCyan)
+
+            FlowLayout(horizontalSpacing: 1, verticalSpacing: 0) {
+                Text("[Inline Mode]").foregroundStyle(.brightGreen)
+                Text("[Text Selection]").foregroundStyle(.brightCyan)
+                Text("[CSI ? 2031]").foregroundStyle(.brightYellow)
+                Text("[Kitty ID Cache]").foregroundStyle(.brightMagenta)
+                Text("[VT100 + PTY]").foregroundStyle(.brightBlue)
+                Text("[Asciinema .cast]").foregroundStyle(.white)
+            }
+
+            ToolCallCard("swift test", subtitle: "40 tests", status: .succeeded, duration: "0.9s", expanded: true) {
+                StreamingMarkdown("```swift\nlet status = \"All tests passed\"\n```", isStreaming: false)
+            }
+
+            ApprovalPrompt("Apply patch to DiffRenderer.swift?", detail: "Status: \(viewModel.agentApprovalStatus)") { decision in
+                switch decision {
+                case .allow:       viewModel.agentApprovalStatus = "Allowed"
+                case .alwaysAllow: viewModel.agentApprovalStatus = "Always Allowed"
+                case .deny:        viewModel.agentApprovalStatus = "Denied"
+                }
+            }
+
+            ChatComposer(
+                text: Binding(
+                    get: { viewModel.agentPrompt },
+                    set: { viewModel.agentPrompt = $0 }
+                ),
+                attachments: ["DiffRenderer.swift"],
+                files: ["DiffRenderer.swift", "TerminalBackend.swift", "VT100Emulator.swift"]
+            ) { submitted in
+                viewModel.agentApprovalStatus = "Sent: \(submitted)"
+                viewModel.agentPrompt = ""
+            }
+
+            ShortcutBar(extraItems: [(key: "Ctrl+I", label: "Inspector")])
+        }
+        .keyBinding(.ctrl("i"), label: "Inspector") {
+            viewModel.showDebugInspector.toggle()
+        }
+        .debugInspector(isPresented: viewModel.showDebugInspector)
     }
 
     @ViewBuilder

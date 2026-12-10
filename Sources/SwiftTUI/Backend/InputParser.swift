@@ -80,8 +80,36 @@ public final class ANSIInputParser: @unchecked Sendable {
                     }
                     i += 2 + consumed
                     continue
-                } else if next == UInt8(ascii: "]") || next == UInt8(ascii: "P") || next == UInt8(ascii: "_") || next == UInt8(ascii: "^") {
-                    // Safely consume and discard OSC (ESC ]), DCS (ESC P), APC (ESC _), or PM (ESC ^) sequences
+                } else if next == UInt8(ascii: "]") {
+                    // OSC sequence: ESC ] <payload> (BEL | ST)
+                    // Parse OSC 52 clipboard read responses; safely discard other OSC sequences.
+                    var scan = i + 2
+                    let maxScan = min(count, scan + 131_072)
+                    var payloadEnd = scan
+                    while scan < maxScan {
+                        if bytes[scan] == 0x07 {
+                            payloadEnd = scan
+                            scan += 1
+                            break
+                        }
+                        if bytes[scan] == 0x1B && scan + 1 < count && bytes[scan + 1] == UInt8(ascii: "\\") {
+                            payloadEnd = scan
+                            scan += 2
+                            break
+                        }
+                        scan += 1
+                        payloadEnd = scan
+                    }
+                    if payloadEnd > i + 2 {
+                        let payload = String(decoding: bytes[(i + 2)..<payloadEnd], as: UTF8.self)
+                        if let clipText = parseOSC52Response(payload) {
+                            events.append(.clipboardData(clipText))
+                        }
+                    }
+                    i = scan
+                    continue
+                } else if next == UInt8(ascii: "P") || next == UInt8(ascii: "_") || next == UInt8(ascii: "^") {
+                    // Safely consume and discard DCS (ESC P), APC (ESC _), or PM (ESC ^) sequences
                     // terminated by BEL (0x07) or ST (ESC \)
                     var scan = i + 2
                     let maxScan = min(count, scan + 1024)
@@ -248,6 +276,16 @@ public final class ANSIInputParser: @unchecked Sendable {
         return 1
     }
 
+    /// Parses an OSC 52 clipboard payload (`52;<target>;<base64>`) into decoded UTF-8 text.
+    private func parseOSC52Response(_ payload: String) -> String? {
+        guard payload.hasPrefix("52;") else { return nil }
+        let rest = payload.dropFirst(3)
+        guard let semi = rest.firstIndex(of: ";") else { return nil }
+        let b64 = String(rest[rest.index(after: semi)...])
+        guard !b64.isEmpty, b64 != "?", let data = Data(base64Encoded: b64) else { return nil }
+        return String(decoding: data, as: UTF8.self)
+    }
+
     // MARK: - CSI Sequences
 
     private func parseCSI(_ bytes: [UInt8], from start: Int) -> (TerminalEvent?, Int) {
@@ -289,6 +327,15 @@ public final class ANSIInputParser: @unchecked Sendable {
                 }
                 if finalByte == UInt8(ascii: "O") && paramBytes.isEmpty {
                     return (.focusLost, consumed)
+                }
+                // Live dark/light mode notification (CSI ? 997 ; 1 n = dark, CSI ? 997 ; 2 n = light)
+                if finalByte == UInt8(ascii: "n") {
+                    let paramStr = String(decoding: paramBytes, as: UTF8.self)
+                    if paramStr == "?997;1" {
+                        return (.colorSchemeChanged(.dark), consumed)
+                    } else if paramStr == "?997;2" {
+                        return (.colorSchemeChanged(.light), consumed)
+                    }
                 }
                 let paramStr = String(decoding: paramBytes, as: UTF8.self)
                 let ev = decodeCSIKey(paramStr: paramStr, finalByte: finalByte)

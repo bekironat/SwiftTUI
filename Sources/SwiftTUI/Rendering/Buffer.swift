@@ -179,10 +179,25 @@ public struct OverlayOperation {
 public struct GraphicsPlacement: Equatable, Hashable, Sendable {
     public var origin: Point
     public var sequence: String
+    /// Optional deterministic Kitty image ID (`i=<id>`) enabling single-transmit caching and `a=d` cleanup.
+    public var kittyImageID: UInt32?
+    /// Lightweight Kitty re-placement sequence (`a=p,i=<id>,...`) used when the image ID is already cached by the terminal.
+    public var kittyPlaceSequence: String?
+    /// Whether this placement targets a `tmux` session requiring DCS passthrough wrapping.
+    public var isTmux: Bool
 
-    public init(origin: Point, sequence: String) {
+    public init(
+        origin: Point,
+        sequence: String,
+        kittyImageID: UInt32? = nil,
+        kittyPlaceSequence: String? = nil,
+        isTmux: Bool = false
+    ) {
         self.origin = origin
         self.sequence = sequence
+        self.kittyImageID = kittyImageID
+        self.kittyPlaceSequence = kittyPlaceSequence
+        self.isTmux = isTmux
     }
 }
 

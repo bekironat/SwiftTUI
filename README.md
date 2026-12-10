@@ -76,18 +76,18 @@ Included in this repository are two comprehensive sample projects:
 - **Rich Terminal Widgets, Visualizations & Autocomplete**:
   - `TextField` and multi-line `TextEditor` (line numbers, syntax highlighting hook, cursor-anchored `AutocompletePopup`).
   - **Form Controls & Pickers**: `Picker` (`.segmented` inline and `.menu` floating dropdown), `Stepper`, `Slider`, `Button`, `Toggle`, and `TabBar`.
-  - **Rich Text & Markdown**: Zero-dependency `Markdown` view rendering headings (`#`, `##`, `###`), `**bold**`, `*italic*`, `` `inline code` ``, bullet/numbered/task lists, blockquotes (`┃`), and fenced code blocks.
+  - **Rich Text, Syntax Highlighting & AI Agent Widgets**: Zero-dependency `Markdown` view (word-wrapping, GFM tables, OSC-8 links, and built-in 11-language `SyntaxHighlighter` for fenced code blocks), `DiffView` (unified & side-by-side with intra-line word diffing), `StreamingMarkdown` (auto-follow token streams), `ToolCallCard`, `ApprovalPrompt`, and `ChatComposer`.
+  - **Embedded Terminal & DevTools**: `TerminalView` with native POSIX PTY (`openpty` + `TIOCSWINSZ`) and `VT100Emulator` screen grid, `LogView` (ANSI SGR parser + auto-tail), `CommandPalette`, `VirtualizedList`, `FilePicker`, `DatePicker`, `Digits`, `FlowLayout`, `ShortcutBar` / `Footer` with multi-key `KeyChord` bindings, optional `VimModalController`, `StreamTerminalBackend` (SSH/WebSocket adapter), and `.debugInspector(isPresented:)`.
   - Hierarchical `Tree` and virtualized 2D `Table` with column sorting, row/cell selection, and inline cell editing with parameterized SQLite transactions.
-  - **Ratatui-Grade Visualizations**: `BarChart` (vertical & horizontal with 1/8th fractional Unicode blocks), `Canvas` (2×4 sub-pixel Braille matrix `U+2800..U+28FF` with Bresenham lines, circles, and mathematical curve plotting), `Gauge`, and `Sparkline`.
+  - **Ratatui-Grade Visualizations & Native Images**: `BarChart` (vertical & horizontal with 1/8th fractional Unicode blocks), `Canvas` (2×4 sub-pixel Braille matrix `U+2800..U+28FF` with Bresenham lines, circles, and mathematical curve plotting), `Gauge`, `Sparkline`, and `Image` (`PixelBitmap` with half-blocks, cached Kitty Graphics with `a=d` cleanup, iTerm2 OSC 1337, Sixel, `tmux` passthrough, and cross-platform PPM/BMP decoding).
   - **Bubble Tea Parity Spinners**: `Spinner` with multi-frame presets (`.dots`, `.line`, `.pulse`, `.arc`, `.meter`).
-- **Terminal Protocols & Input Handling**:
-  - SGR 1006 mouse tracking (clicks, drags, motion, scroll wheel).
-  - Kitty / CSI u extended keyboard protocol & ANSI CSI/SS3 decoding.
-  - Bracketed paste (`CSI ? 2004 h/l`) for safe multi-line pastes.
-  - Terminal window focus reporting (`CSI ? 1004 h/l`).
-- **Headless Testing & High-Resolution Screenshot Engine (`SwiftTUITesting`)**:
+- **Modern Terminal Protocols, Inline Mode & Text Selection**:
+  - Full-screen alternate buffer AND scrollback-preserving inline viewports (`ViewportMode.inline`, `.inlineAuto(maxHeight:)`, and `TerminalApplication.insertBefore(_:)`).
+  - Framework-level mouse drag text selection (double-click word, triple-click line, highlight overlay, OSC-52 copy) plus OSC-52 clipboard read & write, OSC-8 hyperlinks, OSC-9/99/777 desktop notifications, OSC-9;4 taskbar progress, OSC-66 text sizing, OSC-133 shell integration, `CSI ? 2031 h` live dark/light mode switching, and Mode `2027` grapheme clustering.
+  - SGR 1006 mouse tracking, Kitty / CSI u extended keyboard protocol, bracketed paste (`CSI ? 2004 h/l`), focus reporting (`CSI ? 1004 h/l`), and Windows ConPTY/WinSDK support.
+- **Headless Testing, Asciinema & High-Resolution Screenshot Engine (`SwiftTUITesting`)**:
   - Drive any `View` in unit tests via [`TestHarness`](Sources/SwiftTUITesting/TestHarness.swift) with synthetic keyboard/mouse events and buffer assertions.
-  - Export pixel-perfect macOS Terminal PNG screenshots via [`TerminalScreenshotRenderer`](Sources/SwiftTUITesting/TerminalScreenshotRenderer.swift) using native AppKit font rasterization, or vector SVG documents cross-platform.
+  - Export pixel-perfect macOS Terminal PNG screenshots via [`TerminalScreenshotRenderer`](Sources/SwiftTUITesting/TerminalScreenshotRenderer.swift), vector SVG documents cross-platform, or **Asciinema v2 (`.cast`)** recordings via [`AsciinemaRecorder`](Sources/SwiftTUITesting/AsciinemaRecorder.swift).
 
 ---
 

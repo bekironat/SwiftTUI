@@ -147,10 +147,152 @@ public struct PixelBitmap: Equatable, Sendable {
         }
     }
 
+    /// Deterministic 24-bit non-zero content hash (`1...0x00FFFFFF`) suitable as a Kitty Graphics image ID (`i=<id>`).
+    public var kittyImageID: UInt32 {
+        var hash: UInt32 = 2_166_136_261
+        func mix(_ byte: UInt8) {
+            hash ^= UInt32(byte)
+            hash = hash &* 16_777_619
+        }
+        mix(UInt8(truncatingIfNeeded: width))
+        mix(UInt8(truncatingIfNeeded: width >> 8))
+        mix(UInt8(truncatingIfNeeded: height))
+        mix(UInt8(truncatingIfNeeded: height >> 8))
+        for p in pixels {
+            mix(p.r); mix(p.g); mix(p.b); mix(p.a)
+        }
+        let id24 = hash & 0x00FF_FFFF
+        return id24 == 0 ? 1 : id24
+    }
+
+    // MARK: - Cross-Platform Zero-Dependency Decoders (PPM P6 & Uncompressed BMP)
+
+    /// Decodes a binary PPM (`P6`) image payload cross-platform (macOS, Linux, Windows).
+    public init?(ppmData data: Data) {
+        let bytes = Array(data)
+        guard bytes.count >= 7, bytes[0] == UInt8(ascii: "P"), bytes[1] == UInt8(ascii: "6") else { return nil }
+        var idx = 2
+        func readToken() -> String? {
+            while idx < bytes.count {
+                let b = bytes[idx]
+                if b == UInt8(ascii: "#") {
+                    while idx < bytes.count && bytes[idx] != 0x0A { idx += 1 }
+                } else if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                    idx += 1
+                } else {
+                    break
+                }
+            }
+            let start = idx
+            while idx < bytes.count {
+                let b = bytes[idx]
+                if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D || b == UInt8(ascii: "#") { break }
+                idx += 1
+            }
+            guard idx > start else { return nil }
+            return String(decoding: bytes[start..<idx], as: UTF8.self)
+        }
+        guard let wStr = readToken(), let w = Int(wStr),
+              let hStr = readToken(), let h = Int(hStr),
+              let maxStr = readToken(), let maxVal = Int(maxStr),
+              w > 0, h > 0, maxVal > 0, maxVal <= 255 else { return nil }
+        // Skip single whitespace delimiter after maxVal
+        if idx < bytes.count { idx += 1 }
+        let (pixelCount, ov) = w.multipliedReportingOverflow(by: h)
+        guard !ov, pixelCount <= Self.maxPixelCount, idx + pixelCount * 3 <= bytes.count else { return nil }
+        var out: [PixelRGBA] = []
+        out.reserveCapacity(pixelCount)
+        for p in 0..<pixelCount {
+            let base = idx + p * 3
+            out.append(PixelRGBA(r: bytes[base], g: bytes[base + 1], b: bytes[base + 2], a: 255))
+        }
+        self.width = w
+        self.height = h
+        self.pixels = out
+    }
+
+    /// Decodes an uncompressed 24-bit or 32-bit Windows BMP image cross-platform (macOS, Linux, Windows).
+    public init?(bmpData data: Data) {
+        let b = Array(data)
+        guard b.count >= 54, b[0] == UInt8(ascii: "B"), b[1] == UInt8(ascii: "M") else { return nil }
+        func u16(_ o: Int) -> Int { Int(b[o]) | (Int(b[o + 1]) << 8) }
+        func i32(_ o: Int) -> Int {
+            let v = UInt32(b[o]) | (UInt32(b[o + 1]) << 8) | (UInt32(b[o + 2]) << 16) | (UInt32(b[o + 3]) << 24)
+            return Int(Int32(bitPattern: v))
+        }
+        let pixelOffset = i32(10)
+        let rawW = i32(18)
+        let rawH = i32(22)
+        let bpp = u16(28)
+        let compression = i32(30)
+        guard rawW > 0, rawH != 0, compression == 0, (bpp == 24 || bpp == 32), pixelOffset >= 54 else { return nil }
+        let w = rawW
+        let h = abs(rawH)
+        let topDown = rawH < 0
+        let (pixelCount, ov) = w.multipliedReportingOverflow(by: h)
+        guard !ov, pixelCount <= Self.maxPixelCount else { return nil }
+        let bytesPerPixel = bpp / 8
+        let rowStride = ((w * bytesPerPixel + 3) / 4) * 4
+        guard pixelOffset + rowStride * h <= b.count else { return nil }
+
+        var out = Array(repeating: PixelRGBA.clear, count: pixelCount)
+        for row in 0..<h {
+            let dstY = topDown ? row : (h - 1 - row)
+            let rowBase = pixelOffset + row * rowStride
+            for x in 0..<w {
+                let pOff = rowBase + x * bytesPerPixel
+                let blue = b[pOff]
+                let green = b[pOff + 1]
+                let red = b[pOff + 2]
+                let alpha: UInt8 = (bytesPerPixel == 4) ? b[pOff + 3] : 255
+                out[dstY * w + x] = PixelRGBA(r: red, g: green, b: blue, a: alpha)
+            }
+        }
+        self.width = w
+        self.height = h
+        self.pixels = out
+    }
+
     // MARK: - Protocol Escape Sequence Encoders (Kitty, iTerm2 OSC 1337, Sixel)
 
-    /// Encodes this bitmap using the Kitty Graphics Protocol with spec-compliant 4096-byte chunking (`m=1`...`m=0`).
-    public func encodeKittyEscapeSequence(columns: Int? = nil, rows: Int? = nil, chunkSize: Int = 4096) -> String {
+    /// Wraps an escape sequence in `tmux` DCS passthrough (`\ePtmux;...\e\\`), doubling inner ESC bytes.
+    public static func wrapTmuxPassthrough(_ sequence: String) -> String {
+        let escaped = sequence.replacingOccurrences(of: "\u{1B}", with: "\u{1B}\u{1B}")
+        return "\u{1B}Ptmux;\(escaped)\u{1B}\\"
+    }
+
+    /// Encodes a Kitty Graphics delete sequence (`a=d,d=I,i=<id>`) to free a cached image when unmounted.
+    public static func encodeKittyDeleteSequence(imageID: UInt32, isTmux: Bool = false) -> String {
+        let seq = "\u{1B}_Ga=d,d=I,i=\(imageID),q=2;\u{1B}\\"
+        return isTmux ? wrapTmuxPassthrough(seq) : seq
+    }
+
+    /// Encodes a lightweight Kitty Graphics placement command (`a=p,i=<id>,c=<cols>,r=<rows>`) for an already-transmitted image.
+    public static func encodeKittyPlaceSequence(
+        imageID: UInt32,
+        columns: Int? = nil,
+        rows: Int? = nil,
+        unicodePlaceholders: Bool = false,
+        isTmux: Bool = false
+    ) -> String {
+        var params = "a=p,i=\(imageID),q=2"
+        if let cols = columns { params += ",c=\(cols)" }
+        if let r = rows { params += ",r=\(r)" }
+        if unicodePlaceholders { params += ",U=1" }
+        let seq = "\u{1B}_G\(params);\u{1B}\\"
+        return isTmux ? wrapTmuxPassthrough(seq) : seq
+    }
+
+    /// Encodes this bitmap using the Kitty Graphics Protocol with spec-compliant 4096-byte chunking (`m=1`...`m=0`),
+    /// optional image ID (`i=<id>`) for caching, Unicode placeholder mode (`U=1`), and `tmux` passthrough.
+    public func encodeKittyEscapeSequence(
+        columns: Int? = nil,
+        rows: Int? = nil,
+        imageID: UInt32? = nil,
+        unicodePlaceholders: Bool = false,
+        chunkSize: Int = 4096,
+        isTmux: Bool = false
+    ) -> String {
         var rawRGBA: [UInt8] = []
         rawRGBA.reserveCapacity(width * height * 4)
         for p in pixels {
@@ -163,10 +305,13 @@ public struct PixelBitmap: Equatable, Sendable {
         var params = "a=T,f=32,s=\(width),v=\(height)"
         if let cols = columns { params += ",c=\(cols)" }
         if let r = rows { params += ",r=\(r)" }
+        if let id = imageID { params += ",i=\(id),q=2" }
+        if unicodePlaceholders { params += ",U=1" }
 
         let safeChunk = max(64, chunkSize)
         if b64.utf8.count <= safeChunk {
-            return "\u{1B}_G\(params);\(b64)\u{1B}\\"
+            let seq = "\u{1B}_G\(params);\(b64)\u{1B}\\"
+            return isTmux ? Self.wrapTmuxPassthrough(seq) : seq
         }
 
         // Split into 4096-byte chunks per Kitty Graphics Protocol specification
@@ -179,12 +324,14 @@ public struct PixelBitmap: Equatable, Sendable {
             let end = min(bytes.count, offset + safeChunk)
             let hasMore = end < bytes.count
             let chunkStr = String(decoding: bytes[offset..<end], as: UTF8.self)
+            let chunkSeq: String
             if isFirst {
-                out.append("\u{1B}_G\(params),m=\(hasMore ? 1 : 0);\(chunkStr)\u{1B}\\")
+                chunkSeq = "\u{1B}_G\(params),m=\(hasMore ? 1 : 0);\(chunkStr)\u{1B}\\"
                 isFirst = false
             } else {
-                out.append("\u{1B}_Gm=\(hasMore ? 1 : 0);\(chunkStr)\u{1B}\\")
+                chunkSeq = "\u{1B}_Gm=\(hasMore ? 1 : 0);\(chunkStr)\u{1B}\\"
             }
+            out.append(isTmux ? Self.wrapTmuxPassthrough(chunkSeq) : chunkSeq)
             offset = end
         }
         return out
@@ -378,17 +525,28 @@ public struct Image: View, _PrimitiveView {
                     let cellCols = min(rect.width, activeBitmap.width)
                     let cellRows = min(rect.height, (activeBitmap.height + 1) / 2)
 
+                    let isTmux = ProcessInfo.processInfo.environment["TMUX"] != nil
                     let resolvedProto = (imageProtocol == .auto) ? Image.detectTerminalProtocol() : imageProtocol
                     switch resolvedProto {
                     case .kitty:
-                        let seq = activeBitmap.encodeKittyEscapeSequence(columns: cellCols, rows: cellRows)
-                        buffer.graphicsPlacements.append(GraphicsPlacement(origin: rect.origin, sequence: seq))
+                        let imgID = activeBitmap.kittyImageID
+                        let seq = activeBitmap.encodeKittyEscapeSequence(columns: cellCols, rows: cellRows, imageID: imgID, isTmux: isTmux)
+                        let placeSeq = PixelBitmap.encodeKittyPlaceSequence(imageID: imgID, columns: cellCols, rows: cellRows, isTmux: isTmux)
+                        buffer.graphicsPlacements.append(GraphicsPlacement(
+                            origin: rect.origin,
+                            sequence: seq,
+                            kittyImageID: imgID,
+                            kittyPlaceSequence: placeSeq,
+                            isTmux: isTmux
+                        ))
                     case .iterm2:
-                        let seq = activeBitmap.encodeITerm2EscapeSequence(columns: cellCols, rows: cellRows)
-                        buffer.graphicsPlacements.append(GraphicsPlacement(origin: rect.origin, sequence: seq))
+                        let raw = activeBitmap.encodeITerm2EscapeSequence(columns: cellCols, rows: cellRows)
+                        let seq = isTmux ? PixelBitmap.wrapTmuxPassthrough(raw) : raw
+                        buffer.graphicsPlacements.append(GraphicsPlacement(origin: rect.origin, sequence: seq, isTmux: isTmux))
                     case .sixel:
-                        let seq = activeBitmap.encodeSixelEscapeSequence()
-                        buffer.graphicsPlacements.append(GraphicsPlacement(origin: rect.origin, sequence: seq))
+                        let raw = activeBitmap.encodeSixelEscapeSequence()
+                        let seq = isTmux ? PixelBitmap.wrapTmuxPassthrough(raw) : raw
+                        buffer.graphicsPlacements.append(GraphicsPlacement(origin: rect.origin, sequence: seq, isTmux: isTmux))
                     case .halfBlocks, .auto:
                         break
                     }

@@ -6,20 +6,33 @@ import Foundation
 public protocol Scene {
     associatedtype Content: View
     var title: String? { get }
+    var viewportMode: ViewportMode { get }
+    var enableMouse: Bool { get }
     var contentView: Content { get }
 }
 
 extension Scene {
     public var title: String? { nil }
+    public var viewportMode: ViewportMode { .alternateScreen }
+    public var enableMouse: Bool { true }
 }
 
 @MainActor
 public struct WindowGroup<Content: View>: Scene {
     public let title: String?
+    public let viewportMode: ViewportMode
+    public let enableMouse: Bool
     public let contentView: Content
 
-    public init(_ title: String? = nil, @ViewBuilder content: () -> Content) {
+    public init(
+        _ title: String? = nil,
+        viewportMode: ViewportMode = .alternateScreen,
+        enableMouse: Bool = true,
+        @ViewBuilder content: () -> Content
+    ) {
         self.title = title
+        self.viewportMode = viewportMode
+        self.enableMouse = enableMouse
         self.contentView = content()
     }
 }
@@ -38,8 +51,20 @@ extension App {
     public static func main() throws {
         let appInstance = Self()
         let scene = appInstance.body
-        let backend = POSIXTerminalBackend(enableMouse: true)
-        let runtime = TerminalApplication(rootView: scene.contentView, backend: backend, windowTitle: scene.title)
+        let caps = TerminalCapabilities.detect()
+        let initialScheme = TerminalCapabilities.detectColorScheme()
+        let backend = POSIXTerminalBackend(
+            enableMouse: scene.enableMouse,
+            viewportMode: scene.viewportMode,
+            enableKittyKeyboard: caps.supportsKittyKeyboard,
+            capabilities: caps
+        )
+        let runtime = TerminalApplication(
+            rootView: scene.contentView,
+            backend: backend,
+            windowTitle: scene.title,
+            colorScheme: initialScheme
+        )
         try runtime.run()
     }
 }
@@ -62,17 +87,27 @@ public final class TerminalApplication<Root: View> {
     public var windowTitle: String?
     /// Optional terminal taskbar/tab progress indicator emitted via OSC 9;4.
     public var terminalProgress: TerminalProgressState?
+    /// Active terminal color scheme (`.dark` or `.light`), updated automatically on `CSI ? 997` notifications.
+    public var colorScheme: ColorScheme
+    /// Framework-level mouse drag text selection controller (highlights cells & copies via OSC-52).
+    public let textSelection = TextSelectionController()
+    /// Whether in-app mouse drag text selection is active when no control consumes a mouse drag.
+    public var enableTextSelection: Bool = true
+    /// Optional callback invoked whenever an OSC 52 clipboard read response arrives.
+    public var onClipboardData: ((String) -> Void)?
 
     public init(
         rootView: Root,
         backend: TerminalBackend = POSIXTerminalBackend(),
         store: StateStore? = nil,
-        windowTitle: String? = nil
+        windowTitle: String? = nil,
+        colorScheme: ColorScheme = .dark
     ) {
         self.rootView = rootView
         self.backend = backend
         self.store = store ?? StateStore()
         self.windowTitle = windowTitle
+        self.colorScheme = colorScheme
         let capturedBackend = backend
         self.store.onDirty = {
             capturedBackend.wakeUp()
@@ -83,6 +118,12 @@ public final class TerminalApplication<Root: View> {
         isRunning = false
     }
 
+    /// Emits permanent lines into terminal scrollback above the live inline viewport (analogous to Bubble Tea's `tea.Println` and Ratatui's `insert_before`).
+    public func insertBefore(_ text: String) {
+        backend.writeAboveViewport(text)
+        store.markDirty()
+    }
+
     /// Performs a single layout + render + overlay pass and flushes the resulting `Buffer` to `backend`.
     @discardableResult
     public func renderFrame() -> Buffer {
@@ -90,13 +131,16 @@ public final class TerminalApplication<Root: View> {
         let rootRect = Rect(origin: .zero, size: termSize)
         var buffer = Buffer(size: termSize)
         let interactions = InteractionRegistry()
-        // Preserve active mouse drag handler (e.g. HSplitView/VSplitView divider dragging) across frames
+        // Preserve active mouse drag handler and multi-key chord matcher state across frames
         interactions.activeDragHandler = lastInteractions.activeDragHandler
+        interactions.chordMatcher = lastInteractions.chordMatcher
 
         store.beginFrameFocusPass()
 
         var env = EnvironmentValues()
         env.terminalSize = termSize
+        env.colorScheme = colorScheme
+        env.theme = (colorScheme == .light) ? .light : .dark
         env.dismiss = DismissAction { [weak self] in
             Task { @MainActor in
                 self?.stop()
@@ -121,6 +165,11 @@ public final class TerminalApplication<Root: View> {
 
         // Execute deferred top-level overlays (AutocompletePopup, Picker dropdowns, Sheets, Alerts)
         buffer.flushOverlays()
+
+        // Apply in-app mouse text selection highlight if active
+        if enableTextSelection, textSelection.selection != nil {
+            textSelection.applyHighlight(to: &buffer, theme: env.theme)
+        }
 
         if buffer.windowTitle == nil, let windowTitle {
             buffer.windowTitle = windowTitle
@@ -148,7 +197,19 @@ public final class TerminalApplication<Root: View> {
             handled = true
 
         case .key(let keyEvent):
-            if quitOnCtrlC && keyEvent.modifiers.contains(.control) &&
+            // Copy active in-app text selection on Cmd+C, Alt+C, or Ctrl+Shift+C
+            if enableTextSelection, textSelection.selection != nil,
+               case .char(let ch) = keyEvent.key, ch.lowercased() == "c",
+               (keyEvent.modifiers.contains(.command) || keyEvent.modifiers.contains(.alt) ||
+                (keyEvent.modifiers.contains(.control) && keyEvent.modifiers.contains(.shift))) {
+                textSelection.copySelection(from: lastBuffer)
+                textSelection.clear()
+                store.markDirty()
+                handled = true
+                break
+            }
+            if quitOnCtrlC && lastInteractions.chordMatcher.pendingKeys.isEmpty &&
+                keyEvent.modifiers.contains(.control) &&
                 (keyEvent.key == .char("c") || keyEvent.key == .char("q")) {
                 stop()
                 return true
@@ -157,6 +218,15 @@ public final class TerminalApplication<Root: View> {
 
         case .mouse(let mouseEvent):
             handled = lastInteractions.handleMouseEvent(mouseEvent, store: store)
+            if !handled && enableTextSelection {
+                if textSelection.handleMouse(mouseEvent, in: lastBuffer) {
+                    store.markDirty()
+                    handled = true
+                }
+            } else if handled, case .down(.left) = mouseEvent.kind, textSelection.selection != nil {
+                textSelection.clear()
+                store.markDirty()
+            }
 
         case .paste(let pastedText):
             if !lastInteractions.handlePasteEvent(pastedText, store: store) {
@@ -172,6 +242,19 @@ public final class TerminalApplication<Root: View> {
 
         case .focusGained, .focusLost:
             store.markDirty()
+            handled = true
+
+        case .clipboardData(let text):
+            TerminalClipboard.shared.receiveReadResponse(text)
+            onClipboardData?(text)
+            store.markDirty()
+            handled = true
+
+        case .colorSchemeChanged(let scheme):
+            if colorScheme != scheme {
+                colorScheme = scheme
+                store.markDirty()
+            }
             handled = true
 
         case .tick:

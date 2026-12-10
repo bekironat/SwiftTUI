@@ -94,6 +94,10 @@ public final class InteractionRegistry {
     public private(set) var bubbleKeyHandlers: [@MainActor (KeyEvent) -> Bool] = []
     /// Global keyboard shortcuts (from `.keyboardShortcut`).
     public private(set) var shortcuts: [ShortcutEntry] = []
+    /// Discoverable single-key and multi-key chord bindings (from `.keyBinding`).
+    public private(set) var registeredKeyBindings: [KeyBindingEntry] = []
+    /// Stateful multi-key chord matcher shared across frames by `TerminalApplication`.
+    public var chordMatcher: KeyChordMatcher = KeyChordMatcher()
     /// Mouse hit targets evaluated by descending `zIndex` and reverse registration order (topmost first).
     public private(set) var mouseTargets: [MouseTarget] = []
     /// Active drag handler when a mouse drag is in progress (e.g. `HSplitView` / `VSplitView` divider).
@@ -136,6 +140,10 @@ public final class InteractionRegistry {
 
     public func registerShortcut(matches: @escaping @MainActor (KeyEvent) -> Bool, action: @escaping @MainActor () -> Void) {
         shortcuts.append(ShortcutEntry(matches: matches, action: action))
+    }
+
+    public func registerKeyBinding(_ entry: KeyBindingEntry) {
+        registeredKeyBindings.append(entry)
     }
 
     public func registerMouseTarget(rect: Rect, zIndex: Int = 0, handler: @escaping @MainActor (MouseEvent) -> Bool) {
@@ -183,7 +191,21 @@ public final class InteractionRegistry {
             }
         }
 
-        // 2. Global keyboard shortcuts (if modifier key or function key is used)
+        // 2. Global keyboard shortcuts & multi-key chords
+        if !registeredKeyBindings.isEmpty {
+            switch chordMatcher.process(event, against: registeredKeyBindings) {
+            case .matched(let entry):
+                entry.action()
+                store.markDirty()
+                return true
+            case .pendingPrefix:
+                store.markDirty()
+                return true
+            case .none:
+                break
+            }
+        }
+
         let isShortcutCandidate = !event.modifiers.isEmpty || {
             if case .f = event.key { return true }
             return false
